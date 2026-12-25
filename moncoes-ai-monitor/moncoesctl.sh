@@ -27,6 +27,20 @@ case "${1:-status}" in
     cat "$BASE/data/health.json"
     ;;
   report-daily)
+    if (( $# > 1 )); then
+      if [[ "$2" != "--recheck" || $# -ne 6 ]]; then
+        echo "Uso: sudo moncoesctl report-daily --recheck DVR/CANAL AAAA-MM-DD HH:MM HH:MM" >&2
+        exit 2
+      fi
+      shift
+      # Run with the monitor's credentials, never as root. Keep the normal timer untouched.
+      exec systemd-run --quiet --wait --pipe --collect \
+        -p User=moncoesai -p Group=moncoesai -p UMask=0077 \
+        -p EnvironmentFile=/etc/moncoes-ai/moncoes.env \
+        -p WorkingDirectory="$BASE/app" -p NoNewPrivileges=yes -p PrivateTmp=yes \
+        -p ProtectSystem=strict -p ProtectHome=yes -p ReadWritePaths="$BASE" \
+        "$BASE/venv/bin/python" -u "$BASE/app/report.py" --period daily "$@"
+    fi
     systemctl start moncoes-ai-report-daily.service
     ls -1t "$BASE/reports"/relatorio_daily_*.pdf | head -1
     ;;

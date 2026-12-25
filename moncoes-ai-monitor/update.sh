@@ -15,6 +15,52 @@ if [[ ! -d "$BASE/app" || ! -f /etc/moncoes-ai/moncoes.env ]]; then
   exit 1
 fi
 
+if [[ "${1:-}" == "--code-only" ]]; then
+  # Update only the sequence/replay code, keeping site-specific camera settings.
+  # Backups must outlive the installer. Never copy secrets into the checkout.
+  files=(monitor.py report.py daily_review.py sequence.py)
+  backup="$(mktemp -d /var/backups/moncoes-code.XXXXXXXX)"
+  echo "Backup do código anterior: $backup"
+  bash -n "$PKG_DIR/moncoesctl.sh"
+  "$BASE/venv/bin/python" -m py_compile "$PKG_DIR/app/"*.py
+  for f in "${files[@]}"; do
+    [[ -f "$PKG_DIR/app/$f" ]]
+    if [[ -f "$BASE/app/$f" ]]; then cp -p "$BASE/app/$f" "$backup/$f"; fi
+  done
+  cp -p /usr/local/bin/moncoesctl "$backup/moncoesctl"
+  rollback() {
+    trap - ERR INT TERM
+    echo "Falha na atualização. Restaurando o código anterior..." >&2
+    for f in "${files[@]}"; do
+      if [[ -f "$backup/$f" ]]; then
+        cp -p "$backup/$f" "$BASE/app/$f"
+      else
+        rm -f -- "$BASE/app/$f"
+      fi
+    done
+    cp -p "$backup/moncoesctl" /usr/local/bin/moncoesctl
+    systemctl restart moncoes-ai-monitor.service
+    exit 1
+  }
+  trap rollback ERR INT TERM
+  for f in "${files[@]}"; do
+    install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0640 "$PKG_DIR/app/$f" "$BASE/app/.$f.new"
+    mv -f "$BASE/app/.$f.new" "$BASE/app/$f"
+  done
+  runuser -u "$SERVICE_USER" -- "$BASE/venv/bin/python" -B -I -c \
+    'import sys; sys.path.insert(0, "/opt/moncoes-ai/app"); import monitor, report, daily_review'
+  install -m 0755 "$PKG_DIR/moncoesctl.sh" /usr/local/bin/moncoesctl
+  systemctl restart moncoes-ai-monitor.service
+  sleep 4
+  systemctl is-active --quiet moncoes-ai-monitor.service
+  trap - ERR INT TERM
+  echo "Monitor ativo. Configuração local e agendamentos preservados."
+  exit 0
+elif [[ $# -ne 0 ]]; then
+  echo "Uso: sudo bash update.sh [--code-only]" >&2
+  exit 2
+fi
+
 echo "Atualizando Monções AI Monitor sem alterar credenciais, banco ou evidências..."
 
 # Valida o novo código e prepara dependências/modelo antes de interromper
@@ -65,4 +111,5 @@ fi
 echo
 systemctl --no-pager --full status moncoes-ai-monitor.service || true
 echo
+install -m 0755 "$PKG_DIR/moncoesctl.sh" /usr/local/bin/moncoesctl
 echo "Atualização concluída com verificação automática e rollback de segurança."

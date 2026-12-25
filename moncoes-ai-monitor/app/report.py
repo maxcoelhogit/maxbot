@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import tempfile
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -370,10 +371,11 @@ def _event_block(row, image_path: Path | None, styles):
             ]
         ),
     )
+    display_time = row["display_time"] if "display_time" in row.keys() else _fmt(row["started_at"])
     heading = Table(
         [[
             Paragraph(
-                f"<b>{escape(_fmt(row['started_at']))} - "
+                f"<b>{escape(display_time)} - "
                 f"{escape(row['camera_name'] or ('Câmera ' + str(row['channel'])))}</b>",
                 styles["Subsection"],
             ),
@@ -399,9 +401,10 @@ def _event_block(row, image_path: Path | None, styles):
         ),
     ]
     if row["rule_reference"]:
+        label = "Amostragem" if "display_time" in row.keys() else "Regra relacionada"
         body.append(
             Paragraph(
-                f"<b>Regra relacionada:</b> {escape(row['rule_reference'])}",
+                f"<b>{label}:</b> {escape(row['rule_reference'])}",
                 styles["Small"],
             )
         )
@@ -430,10 +433,26 @@ def _event_block(row, image_path: Path | None, styles):
     return KeepTogether(body)
 
 
-def build(period: str) -> Path:
+def build(period: str, recheck=None) -> Path:
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"report_{period}_", dir=TMP_DIR) as tmp:
+        return _build(period, recheck, Path(tmp))
+
+
+def _build(period, recheck, report_tmp):
     now = now_local()
     start = now - timedelta(days=1 if period == "daily" else 7)
     cameras = load_json(CONFIG_DIR / "cameras.json")
+
+    if recheck:
+        import daily_review
+        if period != "daily":
+            raise ValueError("A reanálise está disponível apenas no relatório diário")
+        request = daily_review.parse_request(recheck, cameras, now)
+        # For historical days include that local calendar day, not the last 24 h.
+        if request[2].date() != now.date():
+            start = request[2].replace(hour=0, minute=0, second=0, microsecond=0)
+            now = start + timedelta(days=1)
 
     with db() as con:
         rows = con.execute(
@@ -468,12 +487,14 @@ def build(period: str) -> Path:
 
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
-    output = REPORT_DIR / f"relatorio_{period}_{now.strftime('%Y%m%d_%H%M%S')}.pdf"
-    report_tmp = TMP_DIR / f"report_{period}_{now.strftime('%Y%m%d_%H%M%S')}"
-    report_tmp.mkdir(parents=True, exist_ok=True)
+    suffix = ""
+    if recheck:
+        summary, comparisons = daily_review.run(request, rows, cameras, report_tmp)
+        suffix = f"_reanalise_{request[2]:%Y%m%d_%H%M}_{report_tmp.name[-8:]}"
+    output = REPORT_DIR / f"relatorio_{period}_{now_local():%Y%m%d_%H%M%S}{suffix}.pdf"
 
     representative_assets = []
-    for row in _representative_candidates(rows, representative_target):
+    for row in ([] if recheck else _representative_candidates(rows, representative_target)):
         image_path = _event_image(row, cameras, report_tmp)
         if not image_path:
             continue
@@ -496,7 +517,9 @@ def build(period: str) -> Path:
         Spacer(1, 0.35 * cm),
         Paragraph(f"RELATÓRIO {title} DE MONITORAMENTO", styles["ReportTitle"]),
         Paragraph(
-            "Monitoramento por IA - Condomínio Edifício Monções",
+            (f"Reanálise solicitada de {request[0]}/{request[1]} | {request[2]:%d/%m/%Y %H:%M} a "
+             f"{request[3]:%H:%M} | resultado na próxima seção" if recheck else
+             "Monitoramento por IA - Condomínio Edifício Monções"),
             styles["ReportSubtitle"],
         ),
         Table(
@@ -526,7 +549,7 @@ def build(period: str) -> Path:
             ),
         ),
         Spacer(1, 12),
-        Paragraph("Resumo executivo", styles["Section"]),
+        Paragraph("Histórico original" if recheck else "Resumo executivo", styles["Section"]),
         Table(
             [[
                 _metric(len(rows), "eventos processados", styles),
@@ -559,7 +582,10 @@ def build(period: str) -> Path:
         ),
     ]
 
-    if counts["critical"]:
+    if recheck:
+        conclusion_bg = PALE_BLUE
+        conclusion = "Reanálise posterior: " + summary
+    elif counts["critical"]:
         conclusion_bg = PALE_RED
         conclusion = (
             f"Foram detectados {counts['critical']} evento(s) crítico(s) no período. "
@@ -600,10 +626,17 @@ def build(period: str) -> Path:
         ]
     )
 
+    if recheck:
+        daily_review.add_pages(story, styles, f"{request[0]}/{request[1]}", comparisons,
+                               summary, _status_label, _event_block)
+
     if highlights:
         story.extend([PageBreak(), Paragraph("Ocorrências para revisão", styles["Section"])])
         for row in highlights:
-            image_path = _event_image(row, cameras, report_tmp)
+            if recheck:
+                image_path = Path(row["evidence_path"]) if row["evidence_path"] else None
+            else:
+                image_path = _event_image(row, cameras, report_tmp)
             story.append(_event_block(row, image_path, styles))
         if len(relevant) > len(highlights):
             story.append(
@@ -710,10 +743,7 @@ def build(period: str) -> Path:
         ]
     )
 
-    try:
-        doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
-    finally:
-        safe_remove(report_tmp)
+    doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
 
     portal = os.getenv("PORTAL_BASE_URL", "").strip().rstrip("/")
     token = os.getenv("PORTAL_INGEST_TOKEN", "").strip()
@@ -727,8 +757,13 @@ def build(period: str) -> Path:
                     headers={"X-Ingest-Token": token},
                     timeout=30,
                 ).raise_for_status()
-        except Exception:
-            pass
+            if recheck:
+                print("Relatório diário enviado ao Monções Alertas.", flush=True)
+        except Exception as exc:
+            if recheck:
+                print(f"Falha no envio ao portal ({type(exc).__name__}). PDF salvo na VM.", flush=True)
+    elif recheck:
+        print("Portal não configurado. PDF salvo na VM.", flush=True)
 
     return output
 
@@ -740,5 +775,6 @@ if __name__ == "__main__":
         choices=["daily", "weekly"],
         default="daily",
     )
+    parser.add_argument("--recheck", nargs=4, metavar=("DVR/CANAL","DATA","INÍCIO","FIM"))
     args = parser.parse_args()
-    print(build(args.period))
+    print(build(args.period, args.recheck))

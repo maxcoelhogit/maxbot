@@ -51,3 +51,37 @@ sudo moncoesctl production
 ```
 
 Relatórios: `/opt/moncoes-ai/reports`
+
+## Revisão sequencial e relatório diário com nova leitura do DVR
+
+O monitor usa a regra de câmera `ENERGY_ROOM` para analisar eventos de movimento
+em sequência no polling. Amostra até um quadro por segundo, em trechos de
+até 23 s com sobreposição de um segundo. A triagem local percorre a sequência
+inteira. Quando ela libera um trecho, o modelo de revisão recebe as imagens
+separadas em detalhe alto. Isso pode aumentar o custo de API e o tempo de
+processamento. Para voltar ao fluxo anterior, defina `MONCOES_SEQUENCE=0` no
+ambiente do serviço e reinicie o monitor.
+
+Na instalação existente, `sudo bash update.sh --code-only` atualiza o monitor,
+o relatório e o controlador, sem reinstalar dependências nem substituir as
+configurações das câmeras. Salva o código anterior em /var/backups, testa a
+importação e reinicia o monitor. Erros de instalação e ativação acionam restauração.
+
+Para reavaliar uma janela contínua de até cinco minutos no horário local da VM:
+
+```bash
+sudo moncoesctl report-daily --recheck DVR/CANAL AAAA-MM-DD HH:MM HH:MM
+```
+
+Use horários do mesmo dia, com fim exclusivo. O PDF diário identifica a reanálise
+separadamente, preserva os totais originais e é enviado ao portal configurado.
+O relatório normal e os timers continuam disponíveis. Nenhum evento é alterado
+ou publicado pela reanálise. Há registro de uso da API em ai_usage.
+
+O teste reaplica a rotina aos intervalos salvos e examina também lacunas e trechos
+que o pré-filtro descartaria. Um achado apenas complementar não valida a detecção
+automática. Horários são estimativas relativas ao início do playback. Confira
+visualmente a porta, os quadros e o relógio do DVR. A amostragem não comprova
+ausência de ação. O custo depende do número de quadros e do modelo configurado.
+
+Testes locais no diretório do monitor: `python -m unittest discover -s tests -v`.

@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 import requests
 from requests.auth import HTTPDigestAuth
 
+import sequence
 from ai import analyze
 from common import (
     CONFIG_DIR,
@@ -97,6 +98,7 @@ def save_record(
     final,
     evidence: str | None,
     error: str | None = None,
+    model: str | None = None,
 ):
     result = final or triage
     with db() as con:
@@ -140,8 +142,8 @@ def save_record(
                 getattr(result, "rule_reference", None),
                 1 if getattr(result, "needs_human_review", False) else 0,
                 evidence,
-                os.getenv("OPENAI_MODEL", "gpt-5.6-luna"),
-                os.getenv("OPENAI_REVIEW_MODEL", "gpt-5.6-terra"),
+                model or os.getenv("OPENAI_MODEL", "gpt-5.6-luna"),
+                model or os.getenv("OPENAI_REVIEW_MODEL", "gpt-5.6-terra"),
                 error,
             ),
         )
@@ -183,7 +185,9 @@ def process_event(
         return True
 
     key = event_key(dvr, channel, start)
-    if event_exists_nearby(dvr, channel, start):
+    chronological = source == "poll" and sequence.enabled(cam)
+    # Adjacent portions of the same motion are distinct even inside the debounce.
+    if event_exists_nearby(dvr, channel, start, 0 if chronological else SECURITY_DEBOUNCE):
         return True
 
     host = CAMERAS[dvr]["host"]
@@ -195,37 +199,41 @@ def process_event(
     sheet = work / "contact.jpg"
 
     try:
-        if source == "realtime":
-            live_seconds = int(cam.get("capture_seconds", 12))
-            frames = capture_live_frames(
-                host,
-                USER,
-                PASSWORD,
-                channel,
-                work,
-                seconds=live_seconds,
-                count=4,
-                rotate=int(cam.get("rotate", 0)),
-            )
+        if chronological:
+            reading = sequence.review(cam, host, dvr, channel, start, end, work)
+            decision = reading.decision
         else:
-            frames = capture_playback_frames(
-                host,
-                USER,
-                PASSWORD,
-                channel,
-                start,
-                end or start + timedelta(seconds=20),
-                work,
-                count=4,
-                rotate=int(cam.get("rotate", 0)),
-            )
+            if source == "realtime":
+                live_seconds = int(cam.get("capture_seconds", 12))
+                frames = capture_live_frames(
+                    host,
+                    USER,
+                    PASSWORD,
+                    channel,
+                    work,
+                    seconds=live_seconds,
+                    count=4,
+                    rotate=int(cam.get("rotate", 0)),
+                )
+            else:
+                frames = capture_playback_frames(
+                    host,
+                    USER,
+                    PASSWORD,
+                    channel,
+                    start,
+                    end or start + timedelta(seconds=20),
+                    work,
+                    count=4,
+                    rotate=int(cam.get("rotate", 0)),
+                )
 
-        decision = inspect_frames(
-            frames,
-            cam,
-            dvr=dvr,
-            channel=channel,
-        )
+            decision = inspect_frames(
+                frames,
+                cam,
+                dvr=dvr,
+                channel=channel,
+            )
         record_prefilter_result(
             dvr,
             channel,
@@ -251,18 +259,21 @@ def process_event(
             decision.reason,
         )
 
-        make_contact_sheet(frames, sheet)
-        triage = analyze(sheet, cam, dvr, channel, "triage")
-        final = triage
+        if chronological:
+            triage = final = reading.final
+        else:
+            make_contact_sheet(frames, sheet)
+            triage = analyze(sheet, cam, dvr, channel, "triage")
+            final = triage
 
-        if (
-            triage.status in {"potential_occurrence", "critical", "uncertain"}
-            and os.getenv("OPENAI_API_KEY", "").strip()
-        ):
-            try:
-                final = analyze(sheet, cam, dvr, channel, "review")
-            except Exception as exc:
-                log.warning("Segunda revisão IA falhou; usando triagem: %s", exc)
+            if (
+                triage.status in {"potential_occurrence", "critical", "uncertain"}
+                and os.getenv("OPENAI_API_KEY", "").strip()
+            ):
+                try:
+                    final = analyze(sheet, cam, dvr, channel, "review")
+                except Exception as exc:
+                    log.warning("Segunda revisão IA falhou; usando triagem: %s", exc)
 
         evidence_path = None
         if (
@@ -280,7 +291,7 @@ def process_event(
 
         save_record(
             key, dvr, channel, cam, start, end, source,
-            triage, final, evidence_path
+            triage, final, evidence_path, model=reading.model if chronological else None,
         )
 
         portal_payload = {
@@ -631,6 +642,8 @@ def poll_dvr(dvr: str):
             try:
                 events = search_motion(host, channel, start, now)
                 found_total += len(events)
+                if sequence.enabled(cam):
+                    events = [span for a, b in events for span in sequence.spans(a, b)]
                 for event_start, event_end in events:
                     if not process_event(
                         dvr,
