@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "app"))
 def answer(**overrides):
     data = dict(status="normal", category="background_motion", confidence=.96,
                 description="Cena vazia.", reasons=[], rule_reference="Nenhuma",
-                needs_human_review=False, movement="none", object_motion="none", frame_ids=[])
+                needs_human_review=False, door_id=-1, door="none", object_kind="unknown", movement="none", object_motion="none", frame_ids=[])
     return sequence.SequenceAnalysis(**{**data, **overrides})
 
 
@@ -61,9 +61,18 @@ class ReplayTest(unittest.TestCase):
         self.args = ["101/1", self.start.date().isoformat(), "06:00", "06:05"]
         self.root = Path(self.tmp.name)/self._testMethodName
         self.root.mkdir()
+        self.lookup = patch.object(daily_review,"indexed_ranges",return_value=[])
+        self.lookup.start()
+        self.addCleanup(self.lookup.stop)
         with common.db() as conn:
             conn.execute("DELETE FROM events")
             conn.execute("DELETE FROM ai_usage")
+            import allowance
+            allowance._setup(conn)
+            conn.execute("DELETE FROM vision_limits")
+            conn.execute("DELETE FROM vision_reservations")
+            for model in {"gpt-6-luna","gpt-5.6-terra",os.getenv("MONCOES_AI_TRIAGE_MODEL"),os.getenv("MONCOES_AI_REVIEW_MODEL")} - {None}:
+                conn.execute("INSERT INTO vision_limits VALUES(?,?,?,?,?)",(model,1000000,1000000,1000000,"test"))
 
     def test_split_and_no_lost_tail(self):
         for n in range(1,301):
@@ -241,9 +250,9 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(reading.focus), 5)
         self.assertEqual(sequence.focus_views(self.cam, "101", 2, reading.focus, self.root), {})
         req = client.responses.parse.call_args.kwargs["input"][1]["content"]
-        self.assertEqual(len([e for e in req if e["type"] == "input_image"]), 10)
+        self.assertEqual(len([e for e in req if e["type"] == "input_image"]), 2)
         self.assertEqual([e["text"] for e in req if e["type"] == "input_text"][1:],
-                         [label for n in range(5) for label in (f"ID {n}", f"Detalhe do mesmo ID {n}")])
+                         ["Detalhe cronológico da porta","Contexto geral"])
         for change in [dict(object_motion="ambiguous"),dict(frame_ids=[2,2]),dict(object_motion="none")]:
             result, _ = sequence.check(positive().model_copy(update=change),reading.focus,self.gate,5)
             self.assertEqual(result.status, "uncertain")
@@ -264,3 +273,216 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(list(reading.focus.values()), inspect.call_args.args[0])
         classify.assert_called_once()
         self.assertEqual(reading.final.status, "normal")
+
+    def crossing(self,**changes):
+        import crossings
+        values = dict(status="potential_occurrence",category=crossings.PED,confidence=.94,
+                      description="Travessia de teste",rule_reference="",reasons=[],
+                      needs_human_review=True,opening="vehicle",direction="out",before=0,
+                      after=3,foot_crossing=True,vehicle_open_visible=True)
+        return crossings.Crossing(**{**values,**changes})
+
+    def test_side_passage_is_regular_and_unknown_never_notifies(self):
+        import crossings
+        frames = fixture("",3,self.start,self.start+timedelta(seconds=5),self.root,0)
+        side = crossings.check(self.crossing(opening="side"),frames)
+        self.assertEqual((side.category,side.status),("normal_activity","normal"))
+        for diff in [dict(opening="unknown"),dict(before=3),dict(after=12),
+                     dict(direction="unknown"),dict(foot_crossing=False),dict(vehicle_open_visible=False)]:
+            bad = crossings.check(self.crossing(**diff),frames)
+            self.assertEqual(bad.status,"uncertain")
+            self.assertNotEqual(bad.category,crossings.PED)
+        risk = crossings.check(self.crossing(opening="side",status="critical",category="forced_access_attempt"),frames)
+        self.assertEqual(risk.category,"forced_access_attempt")
+        self.assertIn("Entrada a pé",crossings.check(self.crossing(direction="in"),frames).description)
+        self.assertIn("Saída a pé",crossings.check(self.crossing(),frames).description)
+        frames[3]=frames[0]
+        self.assertEqual(crossings.check(self.crossing(),frames).status,"uncertain")
+
+    def test_new_gate_notification_is_admin_only_and_idempotent(self):
+        import crossings
+        when = common.now_local().replace(microsecond=0)
+        common.set_state("gate_admin_from",str(when.timestamp()-15))
+        with common.db() as con:
+            crossings.queue(con)
+            con.execute("DELETE FROM gate_queue")
+            con.execute("DROP TABLE IF EXISTS gate_notices")
+        images=fixture("",3,self.start,self.start+timedelta(seconds=12),self.root,0)
+        client=Mock()
+        response=client.responses.parse.return_value
+        response.service_tier=None
+        response.output_parsed=self.crossing(after=11)
+        with patch.object(monitor,"MODE","observe"),patch.object(monitor,"capture_live_frames",
+             return_value=list(images.values())) as capture,patch.object(monitor,"inspect_frames",
+             side_effect=[sequence.PrefilterDecision(False)]*2+[self.gate]),patch.object(
+             crossings,"OpenAI",return_value=client),patch.object(monitor,"publish_portal_event",
+             return_value=True) as post,patch.object(monitor,"notify_if_critical") as webhook:
+            self.assertTrue(monitor.process_event("100",3,when))
+            self.assertEqual(capture.call_args.kwargs["count"],12)
+            self.assertEqual(client.responses.parse.call_count,1)
+            payload = post.call_args.args[0]
+            self.assertTrue(payload["notify_external"])
+            self.assertEqual(payload["status"],"potential_occurrence")
+            self.assertEqual(payload["category"],crossings.PED)
+            webhook.assert_not_called()
+            self.assertTrue(monitor.process_event("100",3,when))
+            self.assertEqual(post.call_count,1)
+            self.assertFalse(crossings.admin_push(self.crossing(),when,"second-camera"))
+            self.assertFalse(crossings.admin_push(self.crossing(),self.start,"old"))
+            self.assertFalse(crossings.admin_push(self.crossing(opening="side"),when,"side"))
+        common.set_state("gate_admin_from","off")
+        self.assertFalse(crossings.admin_push(self.crossing(direction="in"),when,"disabled"))
+
+    def test_retry_portal_and_deduplication(self):
+        import crossings
+        with common.db() as con:
+            crossings.queue(con)
+            con.execute("DELETE FROM gate_queue")
+        payload=dict(event_key="gate-test",category=crossings.PED,notify_external=True)
+        crossings.enqueue(payload)
+        crossings.enqueue(payload)
+        send=Mock(side_effect=[False,True])
+        crossings.flush(send)
+        crossings.flush(send)
+        self.assertEqual(send.call_count,1)
+        with common.db() as con:
+            con.execute("UPDATE gate_queue SET due=0")
+        crossings.flush(send)
+        crossings.flush(send)
+        self.assertEqual(send.call_count,2)
+        self.assertEqual(send.call_args.args[0],payload)
+
+    def test_cost_admission_is_atomic_and_model_specific(self):
+        import allowance
+        model="test-budget"
+        with common.db() as con:
+            con.execute("INSERT INTO ai_usage(created_at,model,stage,input_tokens,cached_input_tokens,output_tokens) "
+                        "VALUES(?,?,?,?,?,?)",(self.start.isoformat(),model,"triage",25000,5000,4000))
+            con.execute("INSERT INTO ai_usage(created_at,model,stage,input_tokens,output_tokens) "
+                        "VALUES(?,?,?,?,?)",(self.start.isoformat(),model,"daily_recheck",1000000,60000))
+        with allowance.reserve(model,15000,1800):
+            with self.assertRaises(allowance.Limit):
+                with allowance.reserve(model,6000,600):
+                    self.fail()
+        with allowance.reserve(model,18000,3000):
+            pass
+        with self.assertRaises(allowance.Limit):
+            with allowance.reserve("absent",500,100):
+                self.fail()
+        common.record_ai_usage(stage="gate_recheck",model=model,service_tier=None,input_tokens=19500,
+                               cached_input_tokens=500,output_tokens=3000)
+        with self.assertRaises(allowance.Limit):
+            with allowance.reserve(model,1500,100):
+                self.fail()
+
+    def test_replay_limits_preserve_evidence_without_claiming_analysis(self):
+        import allowance
+        req=(*self.request[:3],self.start+timedelta(seconds=8))
+        with patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",return_value=self.gate),\
+                patch.object(sequence,"classify",side_effect=allowance.Limit("Limite preventivo de tokens")):
+            summary,results=daily_review.run(req,[],monitor.CAMERAS,self.root)
+            self.assertIn("0/8",summary)
+            self.assertIn("8 s com imagens apenas",summary)
+            self.assertTrue(results[0].reading.sheet.is_file())
+            self.assertFalse(results[0].reading.evaluated)
+
+    def test_open_door_tracks_only_same_camera_within_three_minutes(self):
+        import door_watch
+        with common.db() as con:
+            door_watch.setup(con)
+            con.execute("DELETE FROM door_windows")
+        until=self.start+timedelta(seconds=20)
+        door_watch.remember("101",1,self.start,until,Mock(door=True,door_id=4,evaluated=True))
+        self.assertIsNone(door_watch.recent("101",2,until))
+        self.assertIsNone(door_watch.recent("101",1,self.end))
+        opened=door_watch.recent("101",1,until)
+        self.assertEqual(opened,self.start+timedelta(seconds=4))
+        process=Mock()
+        door_watch.follow("101",1,self.end,process,lambda *_:[])
+        count=process.call_count
+        self.assertGreater(count,1)
+        self.assertEqual(process.call_args.args[3],opened+timedelta(minutes=3))
+        door_watch.follow("101",1,self.end,process,lambda *_:[])
+        self.assertEqual(process.call_count,count)
+        with patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",return_value=self.gate),\
+                patch.object(sequence,"classify",return_value=answer(movement="carrying",frame_ids=[1,2],
+                object_motion="moves_with_person",object_kind="bench_or_stool")):
+            read=sequence.review(self.cam,"test","101",1,self.start,until,self.root,audit=True)
+        self.assertFalse(door_watch.correlate(read,opened,self.end))
+        self.assertTrue(door_watch.correlate(read,opened,until))
+        self.assertIn("banco ou banqueta",read.final.description)
+        self.assertIn("Origem não demonstrada",read.final.description)
+        self.assertNotEqual(read.final.category,sequence.REMOVAL)
+
+    def test_index_and_timeout_recovery(self):
+        import subprocess
+        end=self.start+timedelta(seconds=20)
+        a=self.start+timedelta(seconds=8)
+        r=daily_review.Result(self.start,end,None)
+        smaller=list(daily_review.indexed_retry(r,[(a,end)]))
+        self.assertEqual([(x.start,x.end) for x in smaller],[(a,end)])
+        err=subprocess.TimeoutExpired("ffmpeg",25,stderr=b"showinfo n: 0 pts: 0 pts_time:0.0\n")
+        with patch.object(sequence.subprocess,"run",side_effect=err):
+            with self.assertRaises(sequence.PlaybackError) as failure:
+                sequence._decode(b"mock",self.root,8,0)
+            self.assertTrue(failure.exception.splittable)
+            Image.new("RGB",(100,50)).save(self.root/"f0001.jpg")
+            self.assertEqual(list(sequence._decode(b"mock",self.root,8,0)),[0])
+
+    def test_report_includes_all_gate_candidates_no_retroactive_notifications(self):
+        import crossings
+        with patch.object(report,"_event_image",return_value=None),patch.object(
+                sequence,"capture",fixture),patch.object(sequence,"inspect_frames",return_value=self.gate),\
+                patch.object(sequence,"classify",return_value=answer()),patch.object(
+                crossings,"classify",return_value=self.crossing()),patch.object(
+                monitor,"publish_portal_event") as post,patch.object(crossings,"enqueue") as enqueue:
+            sheet = self.root/"saved.jpg"
+            Image.new("RGB",(400,200)).save(sheet)
+            for j in range(9):
+                monitor.save_record(str(j),"100",3,monitor.CAMERAS["100"]["channels"]["3"],
+                    self.start+timedelta(seconds=j*24),None,"poll",self.crossing(),self.crossing(),str(sheet))
+            with common.db() as con:
+                rows=con.execute("SELECT * FROM events").fetchall()
+            self.assertEqual(len(crossings.candidates(rows,monitor.CAMERAS)),9)
+            self.assertEqual(len(crossings.recheck(rows,monitor.CAMERAS,self.root)),6)
+            pdf=report.build("daily",self.args)
+            self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+            post.assert_not_called()
+            enqueue.assert_not_called()
+
+    def test_no_combined_exit_over_a_split_recording(self):
+        frames=fixture("",1,self.start,self.start+timedelta(seconds=6),self.root,0)
+        err=sequence.PlaybackError("DVR / RTSP 404")
+        def decode(feed, dest, count, rotate):
+            if count==6:
+                raise err
+            return fixture("",1,self.start,self.start+timedelta(seconds=count),dest,0)
+        with patch.object(sequence,"_decode",side_effect=decode):
+            frames=sequence.capture("test",1,self.start,self.start+timedelta(seconds=6),self.root,0)
+        self.assertEqual(sorted(frames),list(range(6)))
+        hit=positive().model_copy(update=dict(frame_ids=[2,3]))
+        self.assertEqual(sequence.check(hit,frames,self.gate,6)[0].status,"uncertain")
+
+    def test_portal_switch_does_not_enable_general_production(self):
+        import crossings
+        with patch.dict(os.environ,MONCOES_MODE="observe",PORTAL_BASE_URL="https://portal.invalid",
+                        PORTAL_INGEST_TOKEN="test"):
+            with patch.object(monitor.requests,"post") as post:
+                crossings.admin_config("on")
+                self.assertEqual(os.environ["MONCOES_MODE"],"observe")
+                self.assertFalse(crossings.admin_push(self.crossing(),self.start,"old-replay"))
+                self.assertTrue(float(common.get_state("gate_admin_from"))>0)
+                crossings.admin_config("off")
+                self.assertEqual(common.get_state("gate_admin_from"),"off")
+                post.assert_not_called()
+
+    def test_gate_recheck_uses_dvr_for_normal_candidate_without_evidence(self):
+        import crossings
+        rows=[dict(event_key="gate",dvr="100",channel=3,started_at=self.start.isoformat(),
+                   ended_at=None,description="Pessoa sai pelo portão.",category="normal_activity",
+                   evidence_path=None,error=None)]
+        with patch.object(sequence,"capture",fixture),patch.object(crossings,"classify",
+             return_value=self.crossing()),patch.object(crossings,"enqueue") as push:
+            results=crossings.recheck(rows,monitor.CAMERAS,self.root)
+        self.assertIn("DVR",results["gate"])
+        push.assert_not_called()

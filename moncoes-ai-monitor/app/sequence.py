@@ -16,6 +16,8 @@ from openai import OpenAI
 from PIL import Image
 from pydantic import PrivateAttr
 
+import allowance
+import vision
 from ai import Analysis, SYSTEM, _record_response_usage, camera_context
 from common import data_url, make_contact_sheet, playback_url
 from prefilter import PrefilterDecision, inspect_frames
@@ -97,11 +99,14 @@ def _decode(feed: bytes, dest: Path, seconds: int, rotate: int):
     try:
         run = subprocess.run(cmd, input=feed, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, timeout=seconds + 30)
-    except subprocess.TimeoutExpired:
-        raise PlaybackError("FFmpeg / tempo limite de reprodução", splittable=False) from None
+    except subprocess.TimeoutExpired as exc:
+        # A DVR can leave the socket open after supplying usable frames.
+        if not exc.stderr or not any(dest.glob("f*.jpg")):
+            raise PlaybackError("FFmpeg / tempo limite de reprodução") from None
+        run = subprocess.CompletedProcess(cmd, 1, stderr=exc.stderr)
     except FileNotFoundError:
         raise PlaybackError("FFmpeg indisponível", splittable=False, fatal=True) from None
-    if run.returncode:
+    if run.returncode and not any(dest.glob("f*.jpg")):
         raise playback_error(run.stderr, run.returncode)
     stamps = re.findall(rb"showinfo[^\n]*?\bn:\s*(\d+)\s+pts:\s*-?\d+\s+pts_time:([-+.0-9eE]+)", run.stderr)
     frames = {}
@@ -112,7 +117,7 @@ def _decode(feed: bytes, dest: Path, seconds: int, rotate: int):
             continue
         try:
             with Image.open(path) as im:
-                im.verify()
+                im.load()
         except (OSError, ValueError):
             continue
         frames.setdefault(int(t), path)
@@ -151,6 +156,22 @@ def capture(host, channel, start, end, dest, rotate, *, audit=False):
                 break
             if audit or exc.fatal or attempt:
                 raise
+            if "RTSP 404" in str(exc) and seconds >= 6:
+                # In the poller keep retries bounded. Never concatenate separate
+                # playbacks to assert an exit. Keep both halves for review.
+                cut = start + timedelta(seconds=seconds//2)
+                for j,(a,b) in enumerate(((start,cut),(cut,end))):
+                    try:
+                        sub = capture(host, channel, a,b,dest/f"split-{j}",rotate,audit=True)
+                    except PlaybackError as split_error:
+                        if split_error.fatal:
+                            raise
+                        continue
+                    offset = int((a-start).total_seconds())
+                    best.update({n+offset:path for n,path in sub.items()})
+                if best:
+                    break
+                raise
             continue
         if len(got) > len(best):
             best = got
@@ -165,29 +186,33 @@ class SequenceAnalysis(Analysis):
     movement: Literal["none", "passage", "carrying", "exit_with_object", "unclear"]
     object_motion: Literal["none", "moves_with_person", "ambiguous"]
     frame_ids: list[int]
+    door_id: int
+    door: Literal["open_or_access", "closed", "unclear", "none"]
+    object_kind: Literal["bench_or_stool", "table", "chair", "ladder", "other", "unknown", "none"]
     _model: str = PrivateAttr(default="")
 
 
-PROMPT = """Analise somente o que as imagens mostram, inclusive portas ao fundo. Os IDs
-são segundos relativos, pode haver lacunas. Não pressuponha ocorrência.
-Para cada ID, a vista geral e o eventual detalhe são o MESMO instante.
-Primeiro compare a região das mãos e dos braços com o fundo antes e depois da
-passagem. Verifique se alguma estrutura muda de posição com a pessoa ou se
-permanece fixa. Não confunda mobiliário parado com objeto transportado.
-Em object_motion use none se não há indício de transporte, moves_with_person
-se um objeto se desloca com a pessoa, ambiguous se há um indício concreto mas
-oclusão ou falta de nitidez impede distingui-lo do cenário. Neste último caso
-use uncertain, cite os IDs e explique o que ficou encoberto. Descreva a forma
-do objeto e só indique o tipo quando distinguível. Não conte vistas como objetos.
-Diferencie
-cenário sem ação (none), passagem (passage), transporte sem origem visível (carrying),
-saída por uma porta com objeto (exit_with_object) e dúvida (unclear). Cite em
-frame_ids até quatro IDs observados, em ordem. Para energy_room_object_removal
-exija pelo menos dois quadros distintos que mostrem a trajetória de dentro para
-fora com o objeto e evidência de qual porta se trata. Não conclua a origem por
-proximidade, um objeto parado, alguém passando ou um objeto que deixou de aparecer.
-Se houver transporte e a origem for incerta, descreva isso sem atribuir local.
-Não infira autorização, furto ou intenção. Descrição objetiva em até 220 caracteres."""
+OBJECTS = {"bench_or_stool":"banco ou banqueta", "table":"mesa", "chair":"cadeira",
+           "ladder":"escada", "other":"outro objeto", "unknown":"tipo incerto", "none":"tipo incerto"}
+
+PROMPT = """Cada painel tem IDs em segundos, da esquerda para a direita e de cima
+para baixo. IDs iguais em vistas diferentes são um único instante. Ignore células
+vazias. Examine primeiro cada detalhe na porta, inclusive nos extremos. Depois
+compare a cena geral. Separe o que fica parado do que se move com as mãos ou
+braços. Examine rotações e objetos de lado ou de cabeça para baixo. Diferencie
+banco/banqueta, mesa, cadeira, escada, outros e tipo incerto pela forma, proporções,
+apoios e encaixes. Não dê nome ao objeto se a forma for insuficiente. Não suponha
+objeto nem use a mobília fixa como evidência de transporte. Registre door somente
+pelo que se vê. Indique open_or_access para abertura ou passagem pelo vão da sala,
+não por mera proximidade. Em door_id dê o ID da abertura ou passagem, -1 se não houver. Em frame_ids cite até quatro IDs, priorizando os que
+mostram transporte e travessia. Use object_motion moves_with_person apenas com
+deslocamento visível. Se parcialmente encoberto com indício, use ambiguous e
+uncertain. Em movement use none, passage, carrying (transporte sem origem
+visível), exit_with_object (saída de dentro da sala visível) ou unclear.
+Para energy_room_object_removal exija pelo menos dois instantes distintos com a
+trajetória de dentro para fora através da porta identificável. Há lacunas possíveis.
+Jamais infira origem pela proximidade, autorização, intenção ou furto.
+Registre outros riscos visíveis. Descrição factual em até 220 caracteres."""
 
 
 def focus_views(cam, dvr, channel, frames, work):
@@ -218,12 +243,15 @@ def focus_views(cam, dvr, channel, frames, work):
 
 def classify(cam, frames, audit=False, *, focus=None):
     content = [{"type": "input_text", "text": PROMPT + "\n" + camera_context(cam)}]
-    for n, path in sorted(frames.items()):
-        content.extend([{"type": "input_text", "text": f"ID {n}"},
-                        {"type": "input_image", "image_url": data_url(path), "detail": "high"}])
-        if focus and n in focus:
-            content.extend([{"type": "input_text", "text": f"Detalhe do mesmo ID {n}"},
-                            {"type": "input_image", "image_url": data_url(focus[n]), "detail": "high"}])
+    folder = next(iter(frames.values())).parent
+    views = []
+    if focus:
+        views.append(("Detalhe cronológico da porta", vision.grid(focus, folder/"details.jpg",4,280,240)))
+    wide = {n:frames[n] for n in vision.sample(frames)}
+    views.append(("Contexto geral",vision.grid(wide, folder/"overview.jpg",2,480,270)))
+    for name, sheet in views:
+        content.extend([{"type":"input_text","text":name},
+                        {"type":"input_image","image_url":data_url(sheet),"detail":"high"}])
     client = OpenAI(timeout=90.0, max_retries=0)
     failure = AnalysisError("IA / modelo de revisão ausente")
     primary = os.getenv("MONCOES_AI_REVIEW_MODEL", "gpt-6-luna")
@@ -232,20 +260,23 @@ def classify(cam, frames, audit=False, *, focus=None):
         if not model:
             continue
         try:
-            response = client.responses.parse(
-                model=model, store=False, text_format=SequenceAnalysis,
-                input=[{"role": "system", "content": SYSTEM_SEQUENCE},
-                       {"role": "user", "content": content}],
-                reasoning={"effort": os.getenv("MONCOES_AI_REVIEW_REASONING", "high")
-                           if model == primary else "medium"},
-                service_tier=os.getenv("MONCOES_AI_SERVICE_TIER", "default"),
-                max_output_tokens=3000,
-            )
-            _record_response_usage(response, "daily_recheck" if audit else "sequence", model)
+            with allowance.reserve(model, 4500+2300*len(views), 1800):
+                response = client.responses.parse(
+                    model=model, store=False, text_format=SequenceAnalysis,
+                    input=[{"role": "system", "content": SYSTEM_SEQUENCE},
+                           {"role": "user", "content": content}],
+                    reasoning={"effort": os.getenv("MONCOES_AI_REVIEW_REASONING", "high")
+                               if model == primary else "medium"},
+                    service_tier=os.getenv("MONCOES_AI_SERVICE_TIER", "default"),
+                    max_output_tokens=1800,
+                )
+                _record_response_usage(response, "daily_recheck" if audit else "sequence", model)
             if response.output_parsed is not None:
                 response.output_parsed._model = getattr(response, "model", None) or model
                 return response.output_parsed
             failure = AnalysisError("IA / resposta sem análise estruturada")
+        except allowance.Limit:
+            raise
         except Exception as exc:
             code = getattr(exc, "status_code", None)
             reason = f"HTTP {code}" if isinstance(code, int) else type(exc).__name__
@@ -264,6 +295,7 @@ def uncertain(reason):
 
 def supported_motion(frames, ids):
     return (len(ids) >= 2 and all(n in frames for n in range(ids[0], ids[-1]+1))
+            and len({frames[n].parent for n in ids}) == 1
             and len({frames[n].read_bytes() for n in ids}) >= 2)
 
 
@@ -315,9 +347,13 @@ class Reading:
     model: str = ""
     focus: dict[int, Path] | None = None
     transport: str = ""
+    door: bool = False
+    kind: str = ""
+    evaluated: bool = True
+    door_id: int = 0
 
 
-def review(cam, host, dvr, channel, start, end, work, *, audit=False):
+def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=False):
     """Same capture, gate and classifier for live polling and the daily replay."""
     frames = capture(host, channel, start, end, work, int(cam.get("rotate", 0)), audit=audit)
     paths = [frames[n] for n in sorted(frames)]
@@ -339,15 +375,26 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False):
     expected = math.ceil((end-start).total_seconds())
     if len(paths) < expected and not decision.should_analyze:
         decision = PrefilterDecision(True, reason="incomplete_sequence", fail_open=True)
+    if watch and not decision.should_analyze and focus and vision.changes(focus):
+        decision = PrefilterDecision(True, reason="door_followup")
     sheet = work / "contact.jpg"
     result, ids, shown, model = None, [], [], ""
-    transport = ""
+    transport, door, kind = "", False, ""
     if decision.should_analyze or audit:
         if not os.getenv("OPENAI_API_KEY", "").strip():
             raise RuntimeError("IA indisponível")
-        answer = classify(cam, frames, audit, focus=focus)
+        try:
+            answer = classify(cam, frames, audit, focus=focus)
+        except allowance.Limit as exc:
+            result = uncertain(f"{exc}. Sem avaliação da IA. Conferir imagens.")
+            shown = evidence(frames, [], sheet)
+            return Reading(decision, result, sorted(frames), shown, [], sheet, focus=focus, evaluated=False)
         model = answer._model
         result, ids = check(answer, frames, decision, expected)
+        door = bool(answer.door_id in frames and answer.door == "open_or_access")
+        if door and result.status == "normal":
+            result = result.model_copy(update=dict(status="potential_occurrence", category="technical_area_access",
+                                                   needs_human_review=True))
         if result.category == REMOVAL:
             transport = "Possível saída com objeto"
         elif answer.object_motion != "none" or answer.movement in ("carrying", "exit_with_object"):
@@ -356,5 +403,10 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False):
                 transport = "Possível transporte, origem incerta"
             else:
                 transport = "Objeto inconclusivo"
+        if transport:
+            kind = OBJECTS[answer.object_kind] if (answer.object_motion == "moves_with_person"
+                    and supported_motion(frames, ids)) else "tipo incerto"
+            result = result.model_copy(update={"description": f"{transport} ({kind}). " + result.description[:300]})
         shown = evidence(frames, ids, sheet)
-    return Reading(decision, result, sorted(frames), shown, ids, sheet, model, focus, transport)
+    return Reading(decision, result, sorted(frames), shown, ids, sheet, model, focus,
+                   transport, door, kind, result is not None, answer.door_id if door else 0)

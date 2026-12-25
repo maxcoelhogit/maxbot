@@ -18,7 +18,7 @@ fi
 if [[ "${1:-}" == "--code-only" ]]; then
   # Update only the sequence/replay code, keeping site-specific camera settings.
   # Backups must outlive the installer. Never copy secrets into the checkout.
-  files=(monitor.py report.py daily_review.py sequence.py)
+  files=(monitor.py report.py daily_review.py sequence.py allowance.py crossings.py door_watch.py vision.py)
   backup="$(mktemp -d /var/backups/moncoes-code.XXXXXXXX)"
   echo "Backup do código anterior: $backup"
   bash -n "$PKG_DIR/moncoesctl.sh"

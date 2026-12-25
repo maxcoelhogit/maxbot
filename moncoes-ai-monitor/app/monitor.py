@@ -14,6 +14,8 @@ import requests
 from requests.auth import HTTPDigestAuth
 
 import sequence
+import crossings
+import door_watch
 from ai import analyze
 from common import (
     CONFIG_DIR,
@@ -151,17 +153,30 @@ def save_record(
 
 
 def publish_portal_event(payload: dict):
+    gate = payload.get("category") == crossings.PED and payload.get("notify_external")
     if not PORTAL_BASE_URL or not PORTAL_INGEST_TOKEN:
-        return
+        if gate:
+            log.warning("Aviso de portão pendente de configuração do portal")
+        return False
     try:
-        requests.post(
-            f"{PORTAL_BASE_URL}/api/ingest/event",
-            json=payload,
-            headers={"X-Ingest-Token": PORTAL_INGEST_TOKEN},
-            timeout=8,
-        ).raise_for_status()
+        response = requests.post(
+            f"{PORTAL_BASE_URL}/api/ingest/event",json=payload,
+            headers={"X-Ingest-Token":PORTAL_INGEST_TOKEN},timeout=8)
+        response.raise_for_status()
+        if gate:
+            receipt = response.json()
+            sent = int(receipt.get("push_sent",0))
+            if sent:
+                log.info("Portão %s | push administrativo aceito em %d destino(s)",payload["event_key"],sent)
+            elif receipt.get("duplicate"):
+                log.info("Portão %s | já registrado no portal",payload["event_key"])
+            else:
+                log.warning("Portão %s | evento salvo, nenhum push aceito. Conferir inscrição administrativa",
+                            payload["event_key"])
+        return True
     except Exception as exc:
-        log.warning("Falha sincronizando evento com portal: %s", exc)
+        log.warning("Falha sincronizando evento com portal (%s)",type(exc).__name__)
+        return False
 
 
 def notify_if_critical(payload: dict):
@@ -185,7 +200,8 @@ def process_event(
         return True
 
     key = event_key(dvr, channel, start)
-    chronological = source == "poll" and sequence.enabled(cam)
+    chronological = source in ("poll","door_watch") and sequence.enabled(cam)
+    gate = crossings.enabled(cam)
     # Adjacent portions of the same motion are distinct even inside the debounce.
     if event_exists_nearby(dvr, channel, start, 0 if chronological else SECURITY_DEBOUNCE):
         return True
@@ -200,8 +216,14 @@ def process_event(
 
     try:
         if chronological:
-            reading = sequence.review(cam, host, dvr, channel, start, end, work)
+            previous = door_watch.recent(dvr,channel,start)
+            reading = sequence.review(cam, host, dvr, channel, start, end, work,
+                                      watch=previous is not None)
             decision = reading.decision
+            if reading.final:
+                door_watch.correlate(reading,previous,start)
+                if source != "door_watch":
+                    door_watch.remember(dvr,channel,start,end,reading)
         else:
             if source == "realtime":
                 live_seconds = int(cam.get("capture_seconds", 12))
@@ -212,7 +234,7 @@ def process_event(
                     channel,
                     work,
                     seconds=live_seconds,
-                    count=4,
+                    count=12 if gate else 4,
                     rotate=int(cam.get("rotate", 0)),
                 )
             else:
@@ -224,16 +246,13 @@ def process_event(
                     start,
                     end or start + timedelta(seconds=20),
                     work,
-                    count=4,
+                    count=12 if gate else 4,
                     rotate=int(cam.get("rotate", 0)),
                 )
 
-            decision = inspect_frames(
-                frames,
-                cam,
-                dvr=dvr,
-                channel=channel,
-            )
+            groups = [inspect_frames(frames[i:i+4],cam,dvr=dvr,channel=channel)
+                      for i in range(0,len(frames),4)]
+            decision = max(groups,key=lambda d:(d.should_analyze,d.max_confidence))
         record_prefilter_result(
             dvr,
             channel,
@@ -261,6 +280,8 @@ def process_event(
 
         if chronological:
             triage = final = reading.final
+        elif gate:
+            triage = final = crossings.inspect(cam, frames, sheet)
         else:
             make_contact_sheet(frames, sheet)
             triage = analyze(sheet, cam, dvr, channel, "triage")
@@ -291,7 +312,8 @@ def process_event(
 
         save_record(
             key, dvr, channel, cam, start, end, source,
-            triage, final, evidence_path, model=reading.model if chronological else None,
+            triage, final, evidence_path, model=(reading.model if chronological else
+                os.getenv("MONCOES_AI_TRIAGE_MODEL","gpt-6-luna") if gate else None),
         )
 
         portal_payload = {
@@ -307,7 +329,8 @@ def process_event(
             "rule_reference": final.rule_reference,
             "needs_human_review": final.needs_human_review,
             "source": source,
-            "notify_external": MODE == "production",
+            "notify_external": (crossings.admin_push(final,start,key)
+                                if final.category == crossings.PED else MODE == "production"),
         }
 
         # Empty/technical motion remains in the local audit database, but it
@@ -316,7 +339,11 @@ def process_event(
             final.status == "normal"
             and final.category == "background_motion"
         ):
-            publish_portal_event(portal_payload)
+            if gate and final.category == crossings.PED and portal_payload["notify_external"]:
+                crossings.enqueue(portal_payload)
+                crossings.flush(publish_portal_event)
+            else:
+                publish_portal_event(portal_payload)
         else:
             log.info(
                 "Evento técnico %s não publicado no portal: %s",
@@ -346,6 +373,9 @@ def process_event(
         return True
 
     except Exception as exc:
+        if source == "door_watch" and isinstance(exc, sequence.PlaybackError):
+            log.info("Acompanhamento %s sem imagem (%s)",key,exc)
+            return False
         clean_error = safe_exception_text(exc)
         log.error("Falha processando %s: %s", key, clean_error)
         save_record(
@@ -355,8 +385,9 @@ def process_event(
         return False
     finally:
         safe_remove(work)
-        with lock:
-            processing.discard((dvr, channel))
+        if source in ("listener_stop","realtime"):
+            with lock:
+                processing.discard((dvr, channel))
 
 
 def schedule_realtime(dvr: str, index: int):
@@ -523,6 +554,7 @@ def search_motion(
     physical_channel: int,
     start: datetime,
     end: datetime,
+    *, all_files=False,
 ):
     create_text = api_get(host, {"action": "factory.create"})
     match = re.search(r"result=(\d+)", create_text)
@@ -543,8 +575,8 @@ def search_motion(
                     "condition.StartTime": start.strftime("%Y-%m-%d %H:%M:%S"),
                     "condition.EndTime": end.strftime("%Y-%m-%d %H:%M:%S"),
                     "condition.Types[0]": "dav",
-                    "condition.Flags[0]": "Event",
-                    "condition.Events[0]": "VideoMotion",
+                    **({} if all_files else {"condition.Flags[0]":"Event",
+                                             "condition.Events[0]":"VideoMotion"}),
                 },
             )
         except requests.HTTPError as exc:
@@ -600,6 +632,8 @@ def search_motion(
             pass
 
     events.sort()
+    if all_files:
+        return [(a,b) for a,b in events if a < b and a < end and b > start]
     merged: list[tuple[datetime, datetime]] = []
     for start_dt, end_dt in events:
         if (
@@ -633,6 +667,11 @@ def poll_dvr(dvr: str):
             now - timedelta(minutes=POLL_BACKFILL_MINUTES),
         )
 
+        if str(dvr) == "100":
+            try:
+                crossings.flush(publish_portal_event)
+            except Exception as exc:
+                log.warning("Fila do portão indisponível (%s)",type(exc).__name__)
         found_total = 0
         all_ok = True
         for channel_text, cam in CAMERAS[dvr]["channels"].items():
@@ -653,6 +692,8 @@ def poll_dvr(dvr: str):
                         "poll",
                     ):
                         all_ok = False
+                if sequence.enabled(cam):
+                    set_state(f"door_scan_{dvr}_{channel}",now.isoformat())
             except Exception as exc:
                 all_ok = False
                 log.warning(
@@ -679,6 +720,26 @@ def poll_dvr(dvr: str):
         STOP.wait(POLL_SECONDS)
 
 
+def follow_doors():
+    # Slow or missing playback must not hold up the camera polling loop.
+    while not STOP.wait(20):
+        for dvr, dvr_cam in CAMERAS.items():
+            for channel_text, cam in dvr_cam["channels"].items():
+                if not cam.get("enabled") or not sequence.enabled(cam):
+                    continue
+                channel = int(channel_text)
+                try:
+                    # Follow completed windows after the corresponding motion
+                    # scan. Avoid competing with original event ingestion.
+                    scanned = get_state(f"door_scan_{dvr}_{channel}")
+                    if not scanned:
+                        continue
+                    door_watch.follow(dvr,channel,datetime.fromisoformat(scanned),process_event,
+                        lambda a,b: search_motion(dvr_cam["host"],channel,a,b,all_files=True))
+                except Exception as exc:
+                    log.warning("Acompanhamento de porta indisponível (%s)",type(exc).__name__)
+
+
 def handle_signal(*_):
     STOP.set()
 
@@ -696,6 +757,7 @@ if __name__ == "__main__":
 
     threads = [
         threading.Thread(target=listener_dvr100, daemon=True),
+        threading.Thread(target=follow_doors, daemon=True),
         threading.Thread(target=poll_dvr, args=("100",), daemon=True),
         threading.Thread(target=poll_dvr, args=("101",), daemon=True),
     ]

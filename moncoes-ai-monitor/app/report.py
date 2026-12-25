@@ -9,6 +9,8 @@ from html import escape
 from pathlib import Path
 
 import requests
+import crossings
+import allowance
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
@@ -433,6 +435,32 @@ def _event_block(row, image_path: Path | None, styles):
     return KeepTogether(body)
 
 
+def add_gate_index(story, styles, rows, cameras, reviews, metrics):
+    items = crossings.candidates(rows,cameras)
+    story.extend([PageBreak(),Paragraph("Passagens a pé na garagem",styles["Section"]),
+        Paragraph(f"{len(items)} registro(s) para conferência em todo o período. "
+                  "A passagem estreita é de pedestres. Verifique o sentido e a travessia pelo vão grande. "
+                  "A lista inclui candidatos e pode mostrar o mesmo episódio em câmeras diferentes. "
+                  "A revisão posterior não gera alertas.", styles["BodyReport"])])
+    if items:
+        cells = [["Horário","Câmera","Registro original","Revisão posterior"]]
+        for r in reversed(items):
+            item = reviews.get(r["event_key"],"Sem nova leitura")
+            cells.append([_fmt(r["started_at"]), f"{r['dvr']}/{r['channel']}",
+                          (r["description"] or r["category"] or "-")[:200],item[:245]])
+        data = [[Paragraph(escape(v),styles["Small"]) for v in row] for row in cells]
+        story.append(Table(data, colWidths=[n*cm for n in (2.7,1.6,5.7,6.0)], repeatRows=1,
+            style=TableStyle([("BACKGROUND",(0,0),(-1,0),PALE_BLUE),
+                              ("VALIGN",(0,0),(-1,-1),"TOP"),
+                              ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,PALE_BLUE])])))
+    story.extend([Spacer(1,10),Paragraph("Consumo de IA no dia da emissão",styles["Section"]),
+            Paragraph("Tokens por modelo. A reserva é preventiva. Entrada sem cache já faz parte "
+                      "da entrada total. Os limites se aplicam às novas análises da porta e dos portões.",
+                      styles["BodyReport"])])
+    for msg in metrics:
+        story.append(Paragraph(escape(msg),styles["Small"]))
+
+
 def build(period: str, recheck=None) -> Path:
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"report_{period}_", dir=TMP_DIR) as tmp:
@@ -488,8 +516,11 @@ def _build(period, recheck, report_tmp):
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     suffix = ""
+    reviews = {}
     if recheck:
+        usage_start = allowance.run_start()
         summary, comparisons = daily_review.run(request, rows, cameras, report_tmp)
+        reviews = crossings.recheck(rows,cameras,report_tmp)
         suffix = f"_reanalise_{request[2]:%Y%m%d_%H%M}_{report_tmp.name[-8:]}"
     output = REPORT_DIR / f"relatorio_{period}_{now_local():%Y%m%d_%H%M%S}{suffix}.pdf"
 
@@ -630,6 +661,11 @@ def _build(period, recheck, report_tmp):
         daily_review.add_pages(story, styles, f"{request[0]}/{request[1]}", comparisons,
                                summary, _status_label, _event_block)
 
+    metrics = allowance.snapshot()
+    if recheck:
+        metrics = allowance.run_totals(usage_start)+metrics
+        print("\n".join(metrics),flush=True)
+    add_gate_index(story, styles, rows, cameras, reviews, metrics)
     review_title = "Ocorrências para revisão" + (" no histórico original" if recheck else "")
     if highlights:
         story.extend([PageBreak(), Paragraph(review_title, styles["Section"])])

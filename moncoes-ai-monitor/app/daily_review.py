@@ -12,6 +12,7 @@ from reportlab.lib.units import cm
 from reportlab.platypus import Image, KeepTogether, PageBreak, Paragraph, Table, TableStyle
 
 import sequence
+import door_watch
 
 
 @dataclass
@@ -99,6 +100,34 @@ def recovery_windows(r):
                      r.old, retry=True)
 
 
+def indexed_ranges(host, channel, start, end):
+    # Query the actual DVR file catalog, including regular recordings. A missing
+    # or incomplete catalog never eliminates a primary attempt.
+    import monitor
+    try:
+        files = monitor.search_motion(host, channel, start, end, all_files=True)
+        print(f"DVR | {len(files)} intervalo(s) indexado(s)",flush=True)
+        return files
+    except Exception as exc:
+        print(f"Índice do DVR indisponível ({type(exc).__name__}). Busca direta.",flush=True)
+        return []
+
+
+def indexed_retry(r, files):
+    pieces = list(recovery_windows(r))
+    # Try a real file start first where the arbitrarily chosen start was rejected.
+    aligned = set()
+    for a,b in files:
+        x,y = max(a,r.start), min(b,r.end)
+        if x < y and (x,y) != (r.start,r.end):
+            aligned.add((x,y))
+    if aligned and not r.reading:
+        for x,y in sorted(aligned)[:3]:
+            yield Result(x,y,r.old,retry=True)
+    else:
+        yield from pieces
+
+
 def run(request, rows, cameras, root):
     dvr, channel, start, end = request
     host = cameras[dvr]["host"]
@@ -106,7 +135,8 @@ def run(request, rows, cameras, root):
     results = list(plan(request, rows))
     if len(results) > 32:
         raise ValueError("Muitos fragmentos. Reduza a janela de revisão.")
-    covered, retries, stop = set(), [], ""
+    files = indexed_ranges(host, channel, start, end)
+    captured, covered, retries, stop = set(), set(), [], ""
     # First attempt every original window. An empty interval says nothing about its neighbours.
     primary = sorted(results, key=lambda x: x.old is None)
     for label, batch in (("Leitura", primary), ("Recuperação", retries)):
@@ -123,22 +153,34 @@ def run(request, rows, cameras, root):
                                           root / f"recheck-{int(r.retry)}-{i}", audit=True)
                 r.reading = reading
                 offset = int((r.start-start).total_seconds())
-                covered.update(offset+n for n in reading.seconds)
-                label_detail = f" | {reading.transport}" if reading.transport else ""
+                captured.update(offset+n for n in reading.seconds)
+                if reading.evaluated:
+                    covered.update(offset+n for n in reading.seconds)
+                label_detail = f" | {reading.transport} | {reading.kind}" if reading.transport else ""
+                if not reading.evaluated:
+                    label_detail += " | " + reading.final.description
                 print(f"  {r.route} | {reading.final.status} | {reading.final.category}"
                       f" | {len(reading.seconds)} quadros{label_detail}", flush=True)
                 if not r.retry:
-                    retries.extend(recovery_windows(r))
+                    retries.extend(indexed_retry(r,files))
             except Exception as exc:
                 diagnostic = isinstance(exc, (sequence.PlaybackError, sequence.AnalysisError))
                 r.failure = str(exc) if diagnostic else "Processamento / " + type(exc).__name__
                 if diagnostic and exc.fatal:
                     stop = r.failure
                 elif not r.retry and isinstance(exc, sequence.PlaybackError) and exc.splittable:
-                    retries.extend(recovery_windows(r))
+                    retries.extend(indexed_retry(r,files))
                 print(f"  Sem avaliação - {r.failure}", flush=True)
     results.extend(retries)
     results.sort(key=lambda r: (r.start, r.retry))
+    opened, linked = None, []
+    for r in results:
+        if r.reading is None:
+            continue
+        if door_watch.correlate(r.reading, opened, r.start):
+            linked.append(f"{opened:%H:%M:%S} e {r.start:%H:%M:%S} ({r.reading.kind})")
+        if r.reading.door:
+            opened = r.start + timedelta(seconds=r.reading.door_id)
     hits = [r for r in results if r.reading and r.reading.final.category == sequence.REMOVAL]
     total = int((end-start).total_seconds())
     if any(r.route == "Evento original" for r in hits):
@@ -152,6 +194,10 @@ def run(request, rows, cameras, root):
     else:
         note = "A nova análise não sinalizou saída com objeto nas imagens examinadas. Isso não exclui a ocorrência."
     summary = f"{len(covered)}/{total} segundos com imagem analisada. {note}"
+    if linked:
+        summary += " Acesso e transporte próximos no tempo em " + ", ".join(linked[:3]) + "."
+    if len(captured)>len(covered):
+        summary += f" {len(captured)-len(covered)} s com imagens apenas para inspeção local."
     if retries:
         recovered = sum(bool(r.reading) for r in retries)
         summary += f" Recuperação em trechos menores com imagens em {recovered}/{len(retries)} tentativas previstas."
@@ -200,6 +246,8 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
         after = "Sem avaliação"
         if reading:
             after = reading.transport or status_label(reading.final.status).capitalize()
+            if not reading.evaluated:
+                after = "Apenas local"
         table.append([r.start.strftime("%H:%M:%S"), r.end.strftime("%H:%M:%S"), r.route,
                       status_label(r.old).capitalize() if r.old else "-", after,
                       str(len(reading.seconds)) if reading else "-"])

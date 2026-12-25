@@ -6,7 +6,7 @@ Monitor de CFTV do Condomínio Edifício Monções.
 - VM Google Cloud conectada ao ER605 por WireGuard `wg0`
 - DVR `.100`: `VideoMotion` em tempo real via `eventManager.cgi`
 - DVR `.101`: consulta periódica via `mediaFileFind.cgi`
-- FFmpeg: 4 frames por evento e montagem 2x2
+- FFmpeg: amostragem conforme a câmera e evidência em montagem 2x2
 - Pré-filtro local SSD MobileNet/COCO usado como filtro barato antes da OpenAI
 - Gatilho semântico principal: pessoa. Em áreas internas, cão/gato também podem acionar análise para preservar a regra operacional de animal solto; bicicletas e veículos sozinhos são apenas contexto
 - Câmeras da rua: somente pessoa libera análise; carros, motos, caminhões, bicicletas e animais da via pública são ignorados como gatilho
@@ -58,7 +58,7 @@ O monitor usa a regra de câmera `ENERGY_ROOM` para analisar eventos de moviment
 em sequência no polling. Amostra até um quadro por segundo, em trechos de
 até 23 s com sobreposição de um segundo. A triagem local percorre a sequência
 inteira. Quando ela libera um trecho, o modelo de revisão recebe as imagens
-separadas em detalhe alto. Isso pode aumentar o custo de API e o tempo de
+agrupadas em painéis cronológicos. Isso pode aumentar o custo de API e o tempo de
 processamento. Para voltar ao fluxo anterior, defina `MONCOES_SEQUENCE=0` no
 ambiente do serviço e reinicie o monitor.
 
@@ -93,11 +93,60 @@ visualmente a porta, os quadros e o relógio do DVR. A amostragem não comprova
 ausência de ação. O custo depende do número de quadros e do modelo configurado.
 
 Lacunas de reprodução não interrompem a janela inteira. O teste tenta primeiro
-os intervalos planejados. Em caso de falha de mídia, pode consultar as duas
+os intervalos planejados. Em caso de falha, pode consultar o índice ou as duas
 metades separadamente. Em caso de leitura parcial, tenta até duas lacunas do
-intervalo. Não combina trajetórias de tentativas distintas. Falhas de credenciais,
+intervalo. Não confirma uma saída juntando tentativas distintas. Falhas de credenciais,
 limite de API ou ausência do FFmpeg interrompem o teste e os intervalos seguintes
 são marcados como não consultados. O diagnóstico não inclui URLs de reprodução.
 Os detalhes do PDF indicam a hora estimada. O asterisco marca os quadros citados.
 
 Testes locais no diretório do monitor: `python -m unittest discover -s tests -v`.
+
+## Porta, portão de veículos e consumo
+
+A análise da sala usa dois painéis por trecho, com detalhes identificados por
+segundo e amostras gerais. Abertura ou passagem observada inicia uma janela de
+três minutos naquela câmera. Uma tarefa separada verifica intervalos ainda não
+registrados depois que a consulta periódica de movimento avança. A correlação
+temporal sozinha não confirma origem, identidade, quantidade ou autorização.
+A reprodução tenta aproveitar quadros válidos antes de um timeout. Na reanálise,
+a busca de arquivos inclui gravações regulares e tenta intervalos menores.
+Um erro 404 não comprova que o vídeo não existe.
+
+Nas câmeras com GARAGE_PEDESTRIAN, o monitor amostra até 12 imagens locais e
+seleciona até seis por análise em um painel. O vão estreito à esquerda na câmera
+frontal é de pedestres. Somente uma travessia a pé pelo vão veicular visivelmente
+aberto, com sentido e dois momentos diferentes, pode produzir um candidato a
+aviso administrativo. Imagens ambíguas exigem revisão. O código não identifica
+moradores. O relatório lista candidatos localizados por categoria e descrição em
+todo o período, inclusive os que não entraram nos destaques. O comando diário com
+--recheck reavalia no máximo seis candidatos, até dois pelo DVR quando não há
+evidência salva. A reanálise não publica ocorrências nem envia alertas retroativos.
+O semanal habitual inclui a lista, sem refazer a análise de vídeo da semana.
+
+### Ativação restrita à administração
+
+`sudo moncoesctl gate-alerts on` habilita no monitor o envio de pedidos de push
+ao portal para novas travessias, inclusive em modo observe, sem habilitar produção
+geral. Requer uma inscrição de administrador no Monções Alertas. O portal deve
+suportar a categoria pedestrian_garage_access no canal de revisão. Nenhum
+comunicado coletivo é gerado pela regra. Use `gate-alerts status` para verificar
+o seletor e `gate-alerts off` para desativar e cancelar os pedidos pendentes.
+O seletor não comprova entrega. Os logs informam quantos destinos o portal aceitou.
+O monitor limita duplicações por sentido em 15 segundos, ignora eventos anteriores
+à ativação ou com mais de dez minutos e mantém pedidos sem resposta em fila por
+até 15 minutos. O portal evita nova publicação para uma mesma chave. Um retorno
+sem inscrições ativas gera aviso no log, sem reenviar o evento.
+
+### Controle de consumo
+
+Na primeira utilização com histórico, a VM fixa por modelo a média dos dias com
+uso operacional nos sete dias anteriores, sem reanálises. Para os novos fluxos
+de porta e portão, a reserva preventiva verifica entrada, entrada sem cache e
+saída contra o uso total do dia, incluindo chamadas simultâneas e reanálises.
+As demais câmeras mantêm o fluxo original. Sem histórico anterior ou sem margem
+os quadros ficam para revisão local e a IA não é acionada por estes fluxos.
+A entrada é estimada antes de cada chamada e a saída tem limite explícito.
+É um controle em tokens, não um teto financeiro do provedor. Tarifas, cache,
+tráfego de outras câmeras e custos de processamento local podem variar.
+Confira a seção de consumo no PDF e `sudo moncoesctl ai-usage`.

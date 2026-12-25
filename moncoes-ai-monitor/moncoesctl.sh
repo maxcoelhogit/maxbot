@@ -65,7 +65,20 @@ case "${1:-status}" in
       LIMIT 14;
     "
     ;;
+  gate-alerts)
+    case "${2:-status}" in on|off|status) ;; *) echo "Use gate-alerts on|off|status"; exit 2 ;; esac
+    exec systemd-run --quiet --wait --pipe --collect \
+      -p User=moncoesai -p Group=moncoesai -p UMask=0077 \
+      -p EnvironmentFile=/etc/moncoes-ai/moncoes.env \
+      -p WorkingDirectory="$BASE/app" -p NoNewPrivileges=yes -p PrivateTmp=yes \
+      -p ProtectSystem=strict -p ProtectHome=yes -p ReadWritePaths="$BASE" \
+      "$BASE/venv/bin/python" -B "$BASE/app/crossings.py" "${2:-status}"
+    ;;
   ai-usage)
+    systemd-run --quiet --wait --pipe --collect \
+      -p User=moncoesai -p Group=moncoesai -p UMask=0077 \
+      -p EnvironmentFile=/etc/moncoes-ai/moncoes.env -p WorkingDirectory="$BASE/app" \
+      "$BASE/venv/bin/python" -B -c 'import allowance; print("\n".join(allowance.snapshot()))'
     sqlite3 -header -column "$BASE/data/moncoes.db" "
       SELECT
         stage,
@@ -91,7 +104,7 @@ case "${1:-status}" in
     echo "Modo produção ativado."
     ;;
   *)
-    echo "Uso: moncoesctl {status|logs [N]|follow|network|health|report-daily|report-weekly|prefilter|ai-usage|observe|production}"
+    echo "Uso: moncoesctl {status|logs [N]|follow|network|health|report-daily|report-weekly|prefilter|ai-usage|gate-alerts [on|off|status]|observe|production}"
     exit 2
     ;;
 esac
