@@ -630,8 +630,9 @@ def _build(period, recheck, report_tmp):
         daily_review.add_pages(story, styles, f"{request[0]}/{request[1]}", comparisons,
                                summary, _status_label, _event_block)
 
+    review_title = "Ocorrências para revisão" + (" no histórico original" if recheck else "")
     if highlights:
-        story.extend([PageBreak(), Paragraph("Ocorrências para revisão", styles["Section"])])
+        story.extend([PageBreak(), Paragraph(review_title, styles["Section"])])
         for row in highlights:
             if recheck:
                 image_path = Path(row["evidence_path"]) if row["evidence_path"] else None
@@ -650,7 +651,7 @@ def _build(period, recheck, report_tmp):
         story.extend(
             [
                 Spacer(1, 10),
-                Paragraph("Ocorrências para revisão", styles["Section"]),
+                Paragraph(review_title, styles["Section"]),
                 Paragraph(
                     "Nenhuma ocorrência potencial, incerta ou crítica foi destacada no período.",
                     styles["BodyReport"],
@@ -674,7 +675,7 @@ def _build(period, recheck, report_tmp):
     story.extend(
         [
             Spacer(1, 10),
-            Paragraph("Situação técnica", styles["Section"]),
+            Paragraph("Situação técnica do histórico original" if recheck else "Situação técnica", styles["Section"]),
         ]
     )
     if errors:

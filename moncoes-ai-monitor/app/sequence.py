@@ -45,6 +45,44 @@ def spans(start, end):
     yield start, end
 
 
+class PlaybackError(RuntimeError):
+    """Only fixed diagnostic strings can cross the credential boundary."""
+    def __init__(self, reason, *, splittable=True, fatal=False):
+        super().__init__(reason)
+        self.splittable = splittable
+        self.fatal = fatal
+
+
+class AnalysisError(RuntimeError):
+    def __init__(self, reason, fatal=False):
+        super().__init__(reason)
+        self.fatal = fatal
+
+
+def playback_error(stderr, returncode):
+    # FFmpeg stderr may expose full URLs with credentials. Never relay raw lines.
+    err = stderr.lower()
+    status = re.search(rb"(?:failed:|server returned)\s*(\d{3})\b", err)
+    if status:
+        code = int(status[1])
+        return PlaybackError(f"DVR / RTSP {code}", splittable=code in (400, 404, 454, 457, 500),
+                             fatal=code in (401, 403))
+    for token, reason in [(b"connection refused", "conexão recusada"),
+                          (b"no route to host", "sem rota até o DVR"),
+                          (b"network is unreachable", "rede inacessível"),
+                          (b"timed out", "tempo de conexão esgotado"),
+                          (b"no space left", "sem espaço em disco")]:
+        if token in err:
+            return PlaybackError("Reprodução / " + reason, splittable=False)
+    if b"end of file" in err:
+        return PlaybackError("DVR / fim do fluxo sem imagens utilizáveis")
+    if b"invalid data found" in err:
+        return PlaybackError("FFmpeg / fluxo inválido")
+    if b"matches no streams" in err or b"does not contain any stream" in err:
+        return PlaybackError("FFmpeg / sem trilha de vídeo")
+    return PlaybackError(f"FFmpeg / saída {returncode} sem imagens utilizáveis")
+
+
 def _decode(feed: bytes, dest: Path, seconds: int, rotate: int):
     # Use a private stdin playlist instead of a DVR password in argv or log output.
     spin = {0: "", 90: ",transpose=1", 180: ",hflip,vflip", 270: ",transpose=2"}[rotate]
@@ -56,10 +94,15 @@ def _decode(feed: bytes, dest: Path, seconds: int, rotate: int):
            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", filt,
            "-t", str(seconds), "-vsync", "0", "-frames:v", str(seconds),
            "-threads", "1", "-q:v", "2", str(dest / "f%04d.jpg")]
-    run = subprocess.run(cmd, input=feed, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.PIPE, timeout=seconds + 30)
+    try:
+        run = subprocess.run(cmd, input=feed, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, timeout=seconds + 30)
+    except subprocess.TimeoutExpired:
+        raise PlaybackError("FFmpeg / tempo limite de reprodução", splittable=False) from None
+    except FileNotFoundError:
+        raise PlaybackError("FFmpeg indisponível", splittable=False, fatal=True) from None
     if run.returncode:
-        return {}
+        raise playback_error(run.stderr, run.returncode)
     stamps = re.findall(rb"showinfo[^\n]*?\bn:\s*(\d+)\s+pts:\s*-?\d+\s+pts_time:([-+.0-9eE]+)", run.stderr)
     frames = {}
     for index, pts in stamps:
@@ -73,10 +116,16 @@ def _decode(feed: bytes, dest: Path, seconds: int, rotate: int):
         except (OSError, ValueError):
             continue
         frames.setdefault(int(t), path)
+    if not frames:
+        if stamps:
+            raise PlaybackError("FFmpeg / quadros inválidos ou fora do intervalo")
+        if any(dest.glob("f*.jpg")):
+            raise PlaybackError("FFmpeg / quadros sem marca temporal", splittable=False)
+        raise playback_error(run.stderr, run.returncode)
     return frames
 
 
-def capture(host, channel, start, end, dest, rotate):
+def capture(host, channel, start, end, dest, rotate, *, audit=False):
     seconds = math.ceil((end - start).total_seconds())
     if not 1 <= seconds <= MAX_SPAN:
         raise ValueError("Intervalo de reprodução inválido")
@@ -89,32 +138,48 @@ def capture(host, channel, start, end, dest, rotate):
     feed = (f"ffconcat version 1.0\nfile '{url}'\noption rtsp_transport tcp\n"
             "option timeout 22000000\n").encode()
     best = {}
-    for attempt in range(2):
+    # Rechecks use shorter, independent requests on failure (daily_review).
+    for attempt in range(1 if audit else 2):
         folder = dest / str(attempt)
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         for old in folder.glob("f*.jpg"):
             old.unlink()
         try:
             got = _decode(feed, folder, seconds, rotate)
-        except subprocess.TimeoutExpired:
+        except PlaybackError as exc:
+            if best:
+                break
+            if audit or exc.fatal or attempt:
+                raise
             continue
         if len(got) > len(best):
             best = got
         if len(best) == seconds:
             break
     if not best:
-        raise RuntimeError("DVR sem imagens utilizáveis após duas tentativas")
+        raise PlaybackError("DVR / sem imagens utilizáveis")
     return best
 
 
 class SequenceAnalysis(Analysis):
     movement: Literal["none", "passage", "carrying", "exit_with_object", "unclear"]
+    object_motion: Literal["none", "moves_with_person", "ambiguous"]
     frame_ids: list[int]
     _model: str = PrivateAttr(default="")
 
 
 PROMPT = """Analise somente o que as imagens mostram, inclusive portas ao fundo. Os IDs
-são segundos relativos, pode haver lacunas. Não pressuponha ocorrência. Diferencie
+são segundos relativos, pode haver lacunas. Não pressuponha ocorrência.
+Para cada ID, a vista geral e o eventual detalhe são o MESMO instante.
+Primeiro compare a região das mãos e dos braços com o fundo antes e depois da
+passagem. Verifique se alguma estrutura muda de posição com a pessoa ou se
+permanece fixa. Não confunda mobiliário parado com objeto transportado.
+Em object_motion use none se não há indício de transporte, moves_with_person
+se um objeto se desloca com a pessoa, ambiguous se há um indício concreto mas
+oclusão ou falta de nitidez impede distingui-lo do cenário. Neste último caso
+use uncertain, cite os IDs e explique o que ficou encoberto. Descreva a forma
+do objeto e só indique o tipo quando distinguível. Não conte vistas como objetos.
+Diferencie
 cenário sem ação (none), passagem (passage), transporte sem origem visível (carrying),
 saída por uma porta com objeto (exit_with_object) e dúvida (unclear). Cite em
 frame_ids até quatro IDs observados, em ordem. Para energy_room_object_removal
@@ -125,12 +190,42 @@ Se houver transporte e a origem for incerta, descreva isso sem atribuir local.
 Não infira autorização, furto ou intenção. Descrição objetiva em até 220 caracteres."""
 
 
-def classify(cam, frames, audit=False):
+def focus_views(cam, dvr, channel, frames, work):
+    """Post-rotation region of interest. Keep the full view for context."""
+    default = (0, 0, .25, .40) if (str(dvr), int(channel)) == ("101", 1) else None
+    box = cam.get("sequence_focus", default)
+    if not box:
+        return {}
+    try:
+        x, y, right, bottom = map(float, box)
+        if not (0 <= x < right <= 1 and 0 <= y < bottom <= 1):
+            raise ValueError
+    except (ValueError, TypeError):
+        log.warning("Região de detalhe inválida. Mantida a vista geral.")
+        return {}
+    out = {}
+    for n, path in frames.items():
+        with Image.open(path) as im:
+            area = im.crop((int(x*im.width), int(y*im.height),
+                            math.ceil(right*im.width), math.ceil(bottom*im.height)))
+            # Standardize the display without generative enhancement.
+            ratio = min(512/area.width, 512/area.height)
+            out[n] = work / f"focus-{n:03}.jpg"
+            area.resize((max(1, round(area.width*ratio)), max(1, round(area.height*ratio))),
+                        Image.Resampling.LANCZOS).save(out[n], quality=93)
+    return out
+
+
+def classify(cam, frames, audit=False, *, focus=None):
     content = [{"type": "input_text", "text": PROMPT + "\n" + camera_context(cam)}]
     for n, path in sorted(frames.items()):
         content.extend([{"type": "input_text", "text": f"ID {n}"},
                         {"type": "input_image", "image_url": data_url(path), "detail": "high"}])
+        if focus and n in focus:
+            content.extend([{"type": "input_text", "text": f"Detalhe do mesmo ID {n}"},
+                            {"type": "input_image", "image_url": data_url(focus[n]), "detail": "high"}])
     client = OpenAI(timeout=90.0, max_retries=0)
+    failure = AnalysisError("IA / modelo de revisão ausente")
     primary = os.getenv("MONCOES_AI_REVIEW_MODEL", "gpt-6-luna")
     fallback = os.getenv("MONCOES_AI_REVIEW_FALLBACK", "gpt-5.6-terra")
     for model in dict.fromkeys((primary, fallback)):
@@ -150,11 +245,15 @@ def classify(cam, frames, audit=False):
             if response.output_parsed is not None:
                 response.output_parsed._model = getattr(response, "model", None) or model
                 return response.output_parsed
+            failure = AnalysisError("IA / resposta sem análise estruturada")
         except Exception as exc:
-            log.warning("Revisão sequencial indisponível (%s)", type(exc).__name__)
-            if getattr(exc, "status_code", 0) in (401, 403, 429):
+            code = getattr(exc, "status_code", None)
+            reason = f"HTTP {code}" if isinstance(code, int) else type(exc).__name__
+            failure = AnalysisError("IA / " + reason, fatal=code in (401, 403, 429))
+            log.warning("Revisão sequencial indisponível (%s)", reason)
+            if failure.fatal:
                 break
-    raise RuntimeError("Sem resposta estruturada na revisão sequencial")
+    raise failure
 
 
 def uncertain(reason):
@@ -163,18 +262,24 @@ def uncertain(reason):
                     rule_reference="Revisão visual necessária")
 
 
+def supported_motion(frames, ids):
+    return (len(ids) >= 2 and all(n in frames for n in range(ids[0], ids[-1]+1))
+            and len({frames[n].read_bytes() for n in ids}) >= 2)
+
+
 def check(answer, frames, decision, expected):
     ids = sorted(set(answer.frame_ids))
     if len(ids) > 4 or not set(ids).issubset(frames):
         return uncertain("Referências visuais inválidas. Conferir a gravação."), []
     if answer.category == REMOVAL:
-        supported = (answer.movement == "exit_with_object" and len(ids) >= 2
-                     and all(n in frames for n in range(ids[0], ids[-1]+1))
-                     and len({frames[n].read_bytes() for n in ids}) >= 2)
+        supported = (answer.movement == "exit_with_object"
+                     and answer.object_motion == "moves_with_person"
+                     and supported_motion(frames, ids))
         if not supported or answer.status != "critical":
             return uncertain("A sequência não sustenta a origem do objeto. Conferir a porta."), ids
     if answer.status == "normal":
-        if answer.movement in ("carrying", "exit_with_object", "unclear") or answer.needs_human_review:
+        if (answer.object_motion != "none" or answer.needs_human_review
+                or answer.movement in ("carrying", "exit_with_object", "unclear")):
             return uncertain("Conferir deslocamento e origem. " + answer.description[:220]), ids
         if "person" in decision.labels and (answer.category == "background_motion"
                                              or answer.movement == "none"):
@@ -208,14 +313,22 @@ class Reading:
     cited: list[int]
     sheet: Path
     model: str = ""
+    focus: dict[int, Path] | None = None
+    transport: str = ""
 
 
 def review(cam, host, dvr, channel, start, end, work, *, audit=False):
     """Same capture, gate and classifier for live polling and the daily replay."""
-    frames = capture(host, channel, start, end, work, int(cam.get("rotate", 0)))
+    frames = capture(host, channel, start, end, work, int(cam.get("rotate", 0)), audit=audit)
     paths = [frames[n] for n in sorted(frames)]
     groups = [inspect_frames(paths[i:i+4], cam, dvr=dvr, channel=channel)
               for i in range(0, len(paths), 4)]
+    focus = focus_views(cam, dvr, channel, frames, work)
+    if focus and not any(g.should_analyze for g in groups):
+        # A distant person may be too small in the overview for the local detector.
+        details = [focus[n] for n in sorted(focus)]
+        groups.extend(inspect_frames(details[i:i+4], cam, dvr=dvr, channel=channel)
+                      for i in range(0, len(details), 4))
     decision = PrefilterDecision(
         any(g.should_analyze for g in groups),
         labels=tuple(sorted({label for g in groups for label in g.labels})),
@@ -228,11 +341,20 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False):
         decision = PrefilterDecision(True, reason="incomplete_sequence", fail_open=True)
     sheet = work / "contact.jpg"
     result, ids, shown, model = None, [], [], ""
+    transport = ""
     if decision.should_analyze or audit:
         if not os.getenv("OPENAI_API_KEY", "").strip():
             raise RuntimeError("IA indisponível")
-        answer = classify(cam, frames, audit)
+        answer = classify(cam, frames, audit, focus=focus)
         model = answer._model
         result, ids = check(answer, frames, decision, expected)
+        if result.category == REMOVAL:
+            transport = "Possível saída com objeto"
+        elif answer.object_motion != "none" or answer.movement in ("carrying", "exit_with_object"):
+            if (answer.object_motion == "moves_with_person" and answer.movement == "carrying"
+                    and supported_motion(frames, ids)):
+                transport = "Possível transporte, origem incerta"
+            else:
+                transport = "Objeto inconclusivo"
         shown = evidence(frames, ids, sheet)
-    return Reading(decision, result, sorted(frames), shown, ids, sheet, model)
+    return Reading(decision, result, sorted(frames), shown, ids, sheet, model, focus, transport)

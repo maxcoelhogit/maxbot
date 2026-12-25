@@ -62,6 +62,14 @@ separadas em detalhe alto. Isso pode aumentar o custo de API e o tempo de
 processamento. Para voltar ao fluxo anterior, defina `MONCOES_SEQUENCE=0` no
 ambiente do serviço e reinicie o monitor.
 
+Na câmera 101/1, a vista geral é acompanhada de um detalhe do canto superior
+esquerdo de cada quadro. A triagem local também verifica os detalhes se a vista
+geral não passar. As duas vistas compartilham o mesmo ID. Um objeto parcialmente
+encoberto ou em transporte sem origem visível exige revisão, sem presumir retirada.
+Para ajustar o enquadramento após rotação, use `sequence_focus` na configuração
+do canal com [esquerda, topo, direita, base] entre 0 e 1. O padrão de 101/1 é
+`[0, 0, 0.25, 0.40]`. Use `null` para desabilitar os detalhes.
+
 Na instalação existente, `sudo bash update.sh --code-only` atualiza o monitor,
 o relatório e o controlador, sem reinstalar dependências nem substituir as
 configurações das câmeras. Salva o código anterior em /var/backups, testa a
@@ -83,5 +91,13 @@ que o pré-filtro descartaria. Um achado apenas complementar não valida a detec
 automática. Horários são estimativas relativas ao início do playback. Confira
 visualmente a porta, os quadros e o relógio do DVR. A amostragem não comprova
 ausência de ação. O custo depende do número de quadros e do modelo configurado.
+
+Lacunas de reprodução não interrompem a janela inteira. O teste tenta primeiro
+os intervalos planejados. Em caso de falha de mídia, pode consultar as duas
+metades separadamente. Em caso de leitura parcial, tenta até duas lacunas do
+intervalo. Não combina trajetórias de tentativas distintas. Falhas de credenciais,
+limite de API ou ausência do FFmpeg interrompem o teste e os intervalos seguintes
+são marcados como não consultados. O diagnóstico não inclui URLs de reprodução.
+Os detalhes do PDF indicam a hora estimada. O asterisco marca os quadros citados.
 
 Testes locais no diretório do monitor: `python -m unittest discover -s tests -v`.

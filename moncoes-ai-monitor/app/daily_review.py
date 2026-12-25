@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+from itertools import groupby
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from html import escape
 
 from reportlab.lib import colors
 from reportlab.lib.units import cm
-from reportlab.platypus import PageBreak, Paragraph, Table, TableStyle
+from reportlab.platypus import Image, KeepTogether, PageBreak, Paragraph, Table, TableStyle
 
 import sequence
 
@@ -20,9 +21,15 @@ class Result:
     old: str | None
     reading: sequence.Reading | None = None
     failure: str = ""
+    retry: bool = False
+    skipped: bool = False
 
     @property
     def route(self):
+        if self.skipped:
+            return "Não consultado"
+        if self.retry:
+            return "Recuperação"
         if self.failure:
             return "Falha"
         if not self.old:
@@ -72,6 +79,26 @@ def plan(request, rows):
             yield Result(x, y, None)
 
 
+def recovery_windows(r):
+    """One bounded retry per half, or only missing seconds of partial reads."""
+    span = int((r.end-r.start).total_seconds())
+    if not r.reading:
+        cut = r.start + timedelta(seconds=span//2)
+        if span >= 4:
+            yield Result(r.start, cut, r.old, retry=True)
+            yield Result(cut, r.end, r.old, retry=True)
+        return
+    missing = sorted(set(range(span)) - set(r.reading.seconds))
+    # Keep an explicit gap if the stream is badly fragmented. Never synthesize frames.
+    gaps = []
+    for _, group in groupby(enumerate(missing), key=lambda pair: pair[1]-pair[0]):
+        offsets = [n for _, n in group]
+        gaps.append((offsets[0], offsets[-1]+1))
+    for a, b in sorted(gaps, key=lambda gap: gap[0]-gap[1])[:2]:
+        yield Result(r.start + timedelta(seconds=a), r.start + timedelta(seconds=b),
+                     r.old, retry=True)
+
+
 def run(request, rows, cameras, root):
     dvr, channel, start, end = request
     host = cameras[dvr]["host"]
@@ -79,39 +106,83 @@ def run(request, rows, cameras, root):
     results = list(plan(request, rows))
     if len(results) > 32:
         raise ValueError("Muitos fragmentos. Reduza a janela de revisão.")
-    covered, failures = set(), 0
-    # Prioritize the original motion intervals. Never pass old labels to the model.
-    for i, r in enumerate(sorted(results, key=lambda x: x.old is None), 1):
-        tag = r.start.strftime("%H:%M:%S")
-        print(f"[{i}/{len(results)}] {tag} - consultando DVR...", flush=True)
-        if failures >= 3:
-            r.failure = "Interrompido após falhas consecutivas"
-            continue
-        try:
-            r.reading = sequence.review(cam, host, dvr, channel, r.start, r.end,
-                                        root / f"recheck-{i}", audit=True)
-            offset = int((r.start-start).total_seconds())
-            covered.update(offset+n for n in r.reading.seconds)
-            failures = 0
-            print(f"  {r.route} | {r.reading.final.status} | {r.reading.final.category}", flush=True)
-        except Exception as exc:
-            failures += 1
-            r.failure = "Sem avaliação: " + type(exc).__name__
-            print(f"  {r.failure}", flush=True)
-
+    covered, retries, stop = set(), [], ""
+    # First attempt every original window. An empty interval says nothing about its neighbours.
+    primary = sorted(results, key=lambda x: x.old is None)
+    for label, batch in (("Leitura", primary), ("Recuperação", retries)):
+        for i, r in enumerate(batch, 1):
+            tag = r.start.strftime("%H:%M:%S")
+            if stop:
+                r.skipped = True
+                r.failure = "Não consultado após " + stop
+                print(f"  {tag} - {r.failure}", flush=True)
+                continue
+            print(f"{label} [{i}/{len(batch)}] {tag} - consultando DVR...", flush=True)
+            try:
+                reading = sequence.review(cam, host, dvr, channel, r.start, r.end,
+                                          root / f"recheck-{int(r.retry)}-{i}", audit=True)
+                r.reading = reading
+                offset = int((r.start-start).total_seconds())
+                covered.update(offset+n for n in reading.seconds)
+                label_detail = f" | {reading.transport}" if reading.transport else ""
+                print(f"  {r.route} | {reading.final.status} | {reading.final.category}"
+                      f" | {len(reading.seconds)} quadros{label_detail}", flush=True)
+                if not r.retry:
+                    retries.extend(recovery_windows(r))
+            except Exception as exc:
+                diagnostic = isinstance(exc, (sequence.PlaybackError, sequence.AnalysisError))
+                r.failure = str(exc) if diagnostic else "Processamento / " + type(exc).__name__
+                if diagnostic and exc.fatal:
+                    stop = r.failure
+                elif not r.retry and isinstance(exc, sequence.PlaybackError) and exc.splittable:
+                    retries.extend(recovery_windows(r))
+                print(f"  Sem avaliação - {r.failure}", flush=True)
+    results.extend(retries)
+    results.sort(key=lambda r: (r.start, r.retry))
     hits = [r for r in results if r.reading and r.reading.final.category == sequence.REMOVAL]
     total = int((end-start).total_seconds())
     if any(r.route == "Evento original" for r in hits):
         note = "A nova análise sinalizou possível saída com objeto em evento registrado. Confira a porta e a trajetória."
     elif hits:
         note = "Indício somente na busca complementar. O fluxo automático ainda poderia perder a ação."
-    elif len(covered) < total or any(r.failure or r.reading.final.status == "uncertain" for r in results):
+    elif any(r.reading and r.reading.transport for r in results):
+        note = "Inconclusivo. Há indício a revisar. A origem do objeto não foi confirmada."
+    elif len(covered) < total or any(r.reading and r.reading.final.status == "uncertain" for r in results):
         note = "Inconclusivo. Há falhas, lacunas ou ambiguidade. Nenhuma saída com objeto foi confirmada pela análise."
     else:
         note = "A nova análise não sinalizou saída com objeto nas imagens examinadas. Isso não exclui a ocorrência."
     summary = f"{len(covered)}/{total} segundos com imagem analisada. {note}"
+    if retries:
+        recovered = sum(bool(r.reading) for r in retries)
+        summary += f" Recuperação em trechos menores com imagens em {recovered}/{len(retries)} tentativas previstas."
+    if stop:
+        summary += f" Interrupção por {stop}."
     print(summary, flush=True)
     return summary, results
+
+
+def _details(story, styles, r):
+    """Label each sampled detail independently. Never duplicate a missing ID."""
+    views = sorted(r.reading.focus.items())
+    for j in range(0, len(views), 12):
+        block = views[j:j+12]
+        rows = []
+        for i in range(0, len(block), 4):
+            cells = []
+            for n, path in block[i:i+4]:
+                t = (r.start + timedelta(seconds=n)).strftime("%H:%M:%S")
+                cells.append([Image(str(path), width=3.8*cm, height=3*cm, kind="proportional"),
+                              Paragraph(t + (" *" if n in r.reading.cited else ""), styles["Small"])])
+            rows.append(cells + [""]*(4-len(cells)))
+        grid = Table(rows, colWidths=[4*cm]*4, style=TableStyle([
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
+            ("LEFTPADDING", (0,0), (-1,-1), 2),
+            ("RIGHTPADDING", (0,0), (-1,-1), 2),
+            ("BACKGROUND", (0,0), (-1,-1), colors.HexColor("#F3F7FA")),
+        ]))
+        title = (f"Detalhes de {r.start:%H:%M:%S} a {r.end:%H:%M:%S} | "
+                 "Horários estimados. * indica um quadro citado pela IA.")
+        story.append(KeepTogether([Paragraph(title, styles["Small"]), grid]))
 
 
 def add_pages(story, styles, camera, results, summary, status_label, event_block):
@@ -120,15 +191,15 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
                   Paragraph("Comparação posterior. Os totais originais permanecem intactos. "
                             "A coluna de origem distingue a reprodução do fluxo automático da busca "
                             "complementar, que inclui os trechos sem evento salvo ou barrados pelo filtro. "
-                            "Os horários são estimados. Confira o relógio gravado e a sequência original.",
+                            "Recuperação indica uma nova tentativa em intervalo menor. Os horários são estimados. "
+                            "Confira o relógio gravado e a sequência original.",
                             styles["BodyReport"])])
     table = [["Início", "Fim", "Origem", "Antes", "Agora", "Quadros"]]
     for r in results:
         reading = r.reading
         after = "Sem avaliação"
         if reading:
-            after = ("Possível saída" if reading.final.category == sequence.REMOVAL
-                     else status_label(reading.final.status).capitalize())
+            after = reading.transport or status_label(reading.final.status).capitalize()
         table.append([r.start.strftime("%H:%M:%S"), r.end.strftime("%H:%M:%S"), r.route,
                       status_label(r.old).capitalize() if r.old else "-", after,
                       str(len(reading.seconds)) if reading else "-"])
@@ -145,10 +216,14 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
         story.append(Paragraph("Modelo(s): " + escape(", ".join(models)), styles["Small"]))
     for r in results:
         if r.failure:
-            story.append(Paragraph(f"{r.start:%H:%M:%S} - {escape(r.failure)}", styles["Small"]))
+            story.append(Paragraph(f"{r.start:%H:%M:%S} a {r.end:%H:%M:%S} - {escape(r.failure)}",
+                                   styles["Small"]))
     # Always include the original intervals, even when the verdict is still normal.
     for r in results:
-        if not r.reading or (not r.old and r.reading.final.status == "normal"):
+        if not r.reading:
+            continue
+        if (not r.old and r.reading.final.status == "normal"
+                and r.reading.final.category == "background_motion"):
             continue
         reading = r.reading
         def clock(n):
@@ -164,3 +239,5 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
         if not row["confidence"]:
             row["confidence"] = None
         story.append(event_block(row, reading.sheet, styles))
+        if reading.focus and (r.old or reading.final.category != "background_motion" or reading.transport):
+            _details(story, styles, r)

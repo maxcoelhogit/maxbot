@@ -17,16 +17,16 @@ sys.path.insert(0, str(ROOT / "app"))
 def answer(**overrides):
     data = dict(status="normal", category="background_motion", confidence=.96,
                 description="Cena vazia.", reasons=[], rule_reference="Nenhuma",
-                needs_human_review=False, movement="none", frame_ids=[])
+                needs_human_review=False, movement="none", object_motion="none", frame_ids=[])
     return sequence.SequenceAnalysis(**{**data, **overrides})
 
 
 def positive():
     return answer(category=sequence.REMOVAL, movement="exit_with_object",
-                  frame_ids=[1, 2], status="critical", description="Trajetória de teste.")
+                  frame_ids=[1, 2], object_motion="moves_with_person", status="critical", description="Trajetória de teste.")
 
 
-def fixture(host, channel, start, end, dest, rotate):
+def fixture(host, channel, start, end, dest, rotate, *, audit=False):
     dest.mkdir(exist_ok=True, parents=True)
     out = {}
     for i in range(int((end-start).total_seconds())):
@@ -136,6 +136,7 @@ class ReplayTest(unittest.TestCase):
         old=snapshot()
         client=Mock()
         response=client.responses.parse.return_value
+        response.service_tier = None
         response.model="test"
         response.output_parsed=positive()
         with patch.object(report,"_event_image",return_value=None),patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",return_value=self.gate), \
@@ -154,3 +155,112 @@ class ReplayTest(unittest.TestCase):
             self.assertFalse(list(common.TMP_DIR.iterdir()))
             self.assertTrue(report.build("weekly").exists())
             self.assertTrue(report.build("daily").exists())
+
+    def test_gaps_do_not_block_later_windows_and_retry_halves(self):
+        attempts = []
+        def with_gaps(host, channel, start, end, dest, rotate, **kwargs):
+            attempts.append((start, end))
+            if len(attempts) <= 3:
+                raise sequence.PlaybackError("DVR / RTSP 404")
+            return fixture(host, channel, start, end, dest, rotate)
+        request = (*self.request[:3], self.start+timedelta(seconds=80))
+        with patch.object(sequence, "capture", with_gaps), patch.object(
+                sequence, "inspect_frames", return_value=self.gate), patch.object(
+                sequence, "classify", return_value=answer(movement="passage", category="normal_activity")):
+            summary, parts = daily_review.run(request, [], monitor.CAMERAS, self.root)
+        self.assertEqual(len(attempts), 10)
+        self.assertEqual(attempts[3][0], self.start+timedelta(seconds=57))
+        self.assertEqual(len([r for r in parts if r.retry]), 6)
+        self.assertTrue(all(b-a == timedelta(seconds=10) for a,b in attempts[4:]))
+        self.assertIn("80/80", summary)
+        self.assertTrue(all(not r.skipped for r in parts))
+
+    def test_retry_is_complementary_even_for_recorded_period(self):
+        end = self.start+timedelta(seconds=10)
+        event = dict(dvr="101", channel=1, started_at=self.start.isoformat(),
+                     ended_at=end.isoformat(), final_status="normal")
+        def short_only(host, channel, start, end, dest, rotate, **kwargs):
+            if end-start > timedelta(seconds=5):
+                raise sequence.PlaybackError("DVR / RTSP 404")
+            return fixture(host, channel, start, end, dest, rotate)
+        with patch.object(sequence, "capture", short_only), patch.object(
+                sequence, "inspect_frames", return_value=self.gate), patch.object(
+                sequence, "classify", return_value=positive()):
+            summary, parts = daily_review.run((*self.request[:3], end), [event], monitor.CAMERAS, self.root)
+        self.assertIn("somente na busca complementar", summary)
+        self.assertIn("10/10", summary)
+        self.assertEqual([r.route for r in parts], ["Falha","Recuperação","Recuperação"])
+
+    def test_partial_reads_retry_only_missing_intervals(self):
+        end = self.start+timedelta(seconds=10)
+        r = daily_review.Result(self.start, end, None, reading=Mock(seconds=[1,2,6,7,8,9]))
+        parts = list(daily_review.recovery_windows(r))
+        self.assertEqual(sorted((int((p.start-self.start).total_seconds()),
+                                 int((p.end-self.start).total_seconds())) for p in parts),
+                         [(0,1), (3,6)])
+
+    def test_dvr_error_does_not_disclose_url_or_keep_retrying_auth(self):
+        result = Mock(returncode=1, stderr=b"rtsp://admin:SECRET@example/ DESCRIBE failed: 401 Unauthorized")
+        with patch.object(sequence.subprocess, "run", return_value=result) as decode:
+            summary, parts = daily_review.run(self.request, [], monitor.CAMERAS, self.root)
+        self.assertEqual(decode.call_count, 1)
+        self.assertIn("RTSP 401", summary)
+        self.assertNotIn("SECRET", summary + str(parts))
+        self.assertEqual(parts[1].route, "Não consultado")
+        self.assertIn("0/300", summary)
+
+    def test_api_failure_is_distinct_and_redacted(self):
+        client = Mock()
+        error = RuntimeError("SECRET")
+        error.status_code = 429
+        client.responses.parse.side_effect = error
+        with patch.object(sequence, "capture", fixture), patch.object(
+                sequence, "inspect_frames", return_value=self.gate), patch.object(
+                sequence, "OpenAI", return_value=client):
+            summary, parts = daily_review.run(self.request, [], monitor.CAMERAS, self.root)
+        self.assertEqual(client.responses.parse.call_count, 1)
+        self.assertIn("IA / HTTP 429", summary)
+        self.assertNotIn("SECRET", summary + str(parts))
+        self.assertNotIn("RTSP", summary)
+
+    def test_detail_is_not_another_instant_and_carrying_is_not_exit(self):
+        end = self.start+timedelta(seconds=5)
+        client = Mock()
+        response = client.responses.parse.return_value
+        response.service_tier = None
+        response.model = "test"
+        response.output_parsed = answer(category="normal_activity", movement="carrying",
+            object_motion="moves_with_person", frame_ids=[1,2])
+        with patch.object(sequence, "capture", fixture), patch.object(
+                sequence, "inspect_frames", return_value=self.gate), patch.object(
+                sequence, "OpenAI", return_value=client):
+            reading = sequence.review(self.cam, "test", "101", 1, self.start, end, self.root, audit=True)
+        self.assertEqual(reading.final.status, "uncertain")
+        self.assertIn("origem incerta", reading.transport)
+        self.assertEqual(len(reading.seconds), 5)
+        self.assertEqual(len(reading.focus), 5)
+        self.assertEqual(sequence.focus_views(self.cam, "101", 2, reading.focus, self.root), {})
+        req = client.responses.parse.call_args.kwargs["input"][1]["content"]
+        self.assertEqual(len([e for e in req if e["type"] == "input_image"]), 10)
+        self.assertEqual([e["text"] for e in req if e["type"] == "input_text"][1:],
+                         [label for n in range(5) for label in (f"ID {n}", f"Detalhe do mesmo ID {n}")])
+        for change in [dict(object_motion="ambiguous"),dict(frame_ids=[2,2]),dict(object_motion="none")]:
+            result, _ = sequence.check(positive().model_copy(update=change),reading.focus,self.gate,5)
+            self.assertEqual(result.status, "uncertain")
+            self.assertNotEqual(result.category, sequence.REMOVAL)
+        result,_ = sequence.check(answer(category="normal_activity", movement="passage",
+            object_motion="ambiguous", frame_ids=[2]), reading.focus, self.gate, 5)
+        self.assertEqual(result.status, "uncertain")
+
+    def test_focus_can_rescue_a_missed_person_on_live_poll(self):
+        end = self.start+timedelta(seconds=4)
+        with patch.object(sequence, "capture", fixture), patch.object(
+                sequence, "inspect_frames", side_effect=[sequence.PrefilterDecision(False), self.gate]
+                ) as inspect, patch.object(sequence, "classify", return_value=answer(
+                    movement="passage", category="normal_activity", frame_ids=[1, 2])) as classify:
+            reading = sequence.review(self.cam, "test", "101", 1, self.start, end, self.root)
+        self.assertTrue(reading.decision.should_analyze)
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(list(reading.focus.values()), inspect.call_args.args[0])
+        classify.assert_called_once()
+        self.assertEqual(reading.final.status, "normal")
