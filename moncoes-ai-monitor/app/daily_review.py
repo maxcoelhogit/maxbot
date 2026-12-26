@@ -24,6 +24,7 @@ class Result:
     failure: str = ""
     retry: bool = False
     skipped: bool = False
+    anchor: tuple[datetime, datetime] | None = None
 
     @property
     def route(self):
@@ -105,7 +106,9 @@ def indexed_ranges(host, channel, start, end):
     # or incomplete catalog never eliminates a primary attempt.
     import monitor
     try:
-        files = monitor.search_motion(host, channel, start, end, all_files=True)
+        files = monitor.search_motion(host, channel, start-timedelta(seconds=sequence.PREROLL),
+                                      end+timedelta(seconds=2), all_files=True)
+        files = [(a,b) for a,b in files if a < end and b > start]
         print(f"DVR | {len(files)} intervalo(s) indexado(s)",flush=True)
         return files
     except Exception as exc:
@@ -114,18 +117,35 @@ def indexed_ranges(host, channel, start, end):
 
 
 def indexed_retry(r, files):
-    pieces = list(recovery_windows(r))
-    # Try a real file start first where the arbitrarily chosen start was rejected.
-    aligned = set()
-    for a,b in files:
-        x,y = max(a,r.start), min(b,r.end)
-        if x < y and (x,y) != (r.start,r.end):
-            aligned.add((x,y))
-    if aligned and not r.reading:
-        for x,y in sorted(aligned)[:3]:
-            yield Result(x,y,r.old,retry=True)
+    """Bound recovery. Primary reads never depend on the DVR index being complete."""
+    if r.reading:
+        windows = [(p.start,p.end) for p in recovery_windows(r)]
     else:
-        yield from pieces
+        windows = [(r.start,r.end)]
+    count = 0
+    for start,end in windows:
+        match = sequence.aligned_ranges(start,end,files)
+        if match:
+            for x,y,bounds in match:
+                if count >= 2:
+                    return
+                yield Result(x,y,r.old,retry=True,anchor=bounds if bounds != (x,y) else None)
+                count += 1
+        elif r.reading:
+            if count < 2:
+                yield Result(start,end,r.old,retry=True)
+                count += 1
+        elif files and "RTSP 404" in r.failure and not any(a<end and b>start for a,b in files):
+            # A populated catalogue indicates a recording gap. Avoid two more
+            # blind 404s per window. Probe once near an adjacent file boundary.
+            at_end = any(a == end for a,_ in files)
+            at_start = any(b == start for _,b in files)
+            if (at_end or at_start) and (end-start).total_seconds() > 3:
+                dt = timedelta(seconds=3)
+                x,y = (end-dt,end) if at_end else (start,start+dt)
+                yield Result(x,y,r.old,retry=True)
+        else:
+            yield from recovery_windows(r)
 
 
 def run(request, rows, cameras, root):
@@ -136,12 +156,27 @@ def run(request, rows, cameras, root):
     if len(results) > 32:
         raise ValueError("Muitos fragmentos. Reduza a janela de revisão.")
     files = indexed_ranges(host, channel, start, end)
-    captured, covered, retries, stop = set(), set(), [], ""
+    captured, sent, covered = set(), set(), set()
+    retries, scheduled = [], {(r.start,r.end,None) for r in results}
+    stop = hold = ""
+
+    def recover(item):
+        for r in indexed_retry(item,files):
+            retry_key = (r.start,r.end,r.anchor)
+            if retry_key not in scheduled:
+                scheduled.add(retry_key)
+                retries.append(r)
+
     # First attempt every original window. An empty interval says nothing about its neighbours.
     primary = sorted(results, key=lambda x: x.old is None)
     for label, batch in (("Leitura", primary), ("Recuperação", retries)):
         for i, r in enumerate(batch, 1):
             tag = r.start.strftime("%H:%M:%S")
+            offset = int((r.start-start).total_seconds())
+            if r.retry and all(t in captured for t in range(offset, int((r.end-start).total_seconds()))):
+                r.skipped = True
+                r.failure = "Imagens já recuperadas em outra leitura"
+                continue
             if stop:
                 r.skipped = True
                 r.failure = "Não consultado após " + stop
@@ -150,26 +185,30 @@ def run(request, rows, cameras, root):
             print(f"{label} [{i}/{len(batch)}] {tag} - consultando DVR...", flush=True)
             try:
                 reading = sequence.review(cam, host, dvr, channel, r.start, r.end,
-                                          root / f"recheck-{int(r.retry)}-{i}", audit=True)
+                                          root / f"recheck-{int(r.retry)}-{i}", audit=True,
+                                          anchor=r.anchor, hold=hold)
                 r.reading = reading
-                offset = int((r.start-start).total_seconds())
                 captured.update(offset+n for n in reading.seconds)
+                sent.update(offset+n for n in reading.sent)
                 if reading.evaluated:
-                    covered.update(offset+n for n in reading.seconds)
+                    covered.update(offset+n for n in reading.sent)
+                if reading.fatal:
+                    # Suspend API use, not local capture or evidence retention.
+                    hold = reading.failure
                 label_detail = f" | {reading.transport} | {reading.kind}" if reading.transport else ""
                 if not reading.evaluated:
                     label_detail += " | " + reading.final.description
                 print(f"  {r.route} | {reading.final.status} | {reading.final.category}"
-                      f" | {len(reading.seconds)} quadros{label_detail}", flush=True)
+                      f" | {len(reading.seconds)} quadros | {len(reading.sent)} com retorno da IA{label_detail}", flush=True)
                 if not r.retry:
-                    retries.extend(indexed_retry(r,files))
+                    recover(r)
             except Exception as exc:
                 diagnostic = isinstance(exc, (sequence.PlaybackError, sequence.AnalysisError))
                 r.failure = str(exc) if diagnostic else "Processamento / " + type(exc).__name__
                 if diagnostic and exc.fatal:
                     stop = r.failure
                 elif not r.retry and isinstance(exc, sequence.PlaybackError) and exc.splittable:
-                    retries.extend(indexed_retry(r,files))
+                    recover(r)
                 print(f"  Sem avaliação - {r.failure}", flush=True)
     results.extend(retries)
     results.sort(key=lambda r: (r.start, r.retry))
@@ -184,7 +223,7 @@ def run(request, rows, cameras, root):
     hits = [r for r in results if r.reading and r.reading.final.category == sequence.REMOVAL]
     total = int((end-start).total_seconds())
     if not covered and captured:
-        note = "Inconclusivo. A IA não avaliou as imagens disponíveis. A detecção não foi testada."
+        note = "Inconclusivo. Nenhum trecho recebeu classificação válida da IA."
     elif any(r.route == "Evento original" for r in hits):
         note = "A nova análise sinalizou possível saída com objeto em evento registrado. Confira a porta e a trajetória."
     elif hits:
@@ -195,24 +234,34 @@ def run(request, rows, cameras, root):
         note = "Inconclusivo. Há falhas, lacunas ou ambiguidade. Nenhuma saída com objeto foi confirmada pela análise."
     else:
         note = "A nova análise não sinalizou saída com objeto nas imagens examinadas. Isso não exclui a ocorrência."
-    summary = (f"{len(covered)}/{total} segundos com imagem analisada pela IA. "
-               f"{len(captured)}/{total} segundos com imagem recuperada do DVR. {note}")
+    failures = sum(bool(r.reading and r.reading.failure) for r in results)
+    errors_404 = sum("RTSP 404" in r.failure and not r.skipped for r in results)
+    summary = (f"{len(captured)}/{total} segundos com imagem recuperada do DVR. "
+               f"{len(sent)}/{total} com imagem enviada e resposta recebida. "
+               f"{len(covered)}/{total} com classificação válida da IA. {note}")
+    if failures:
+        summary += f" {failures} trecho(s) sem classificação válida."
+    if errors_404:
+        summary += f" {errors_404} retorno(s) RTSP 404."
     if linked:
         summary += " Acesso e transporte próximos no tempo em " + ", ".join(linked[:3]) + "."
     if len(captured)>len(covered):
         summary += f" {len(captured)-len(covered)} s com imagens apenas para inspeção local."
     if retries:
         recovered = sum(bool(r.reading) for r in retries)
-        summary += f" Recuperação em trechos menores com imagens em {recovered}/{len(retries)} tentativas previstas."
+        attempted = sum(not r.skipped for r in retries)
+        summary += f" Recuperação com imagens em {recovered}/{attempted} tentativas."
     if stop:
         summary += f" Interrupção por {stop}."
+    if hold:
+        summary += f" Consultas à IA suspensas após {hold}."
     print(summary, flush=True)
     return summary, results
 
 
 def _details(story, styles, r):
     """Label each sampled detail independently. Never duplicate a missing ID."""
-    views = sorted(r.reading.focus.items())
+    views = sorted((r.reading.focus or r.reading.local_frames).items())
     for j in range(0, len(views), 12):
         block = views[j:j+12]
         rows = []
@@ -221,7 +270,7 @@ def _details(story, styles, r):
             for n, path in block[i:i+4]:
                 t = (r.start + timedelta(seconds=n)).strftime("%H:%M:%S")
                 cells.append([Image(str(path), width=3.8*cm, height=3*cm, kind="proportional"),
-                              Paragraph(t + (" *" if n in r.reading.cited else ""), styles["Small"])])
+                              Paragraph(t + (" *" if n in r.reading.cited else " +" if n in r.reading.sent else ""), styles["Small"])])
             rows.append(cells + [""]*(4-len(cells)))
         grid = Table(rows, colWidths=[4*cm]*4, style=TableStyle([
             ("VALIGN", (0,0), (-1,-1), "TOP"),
@@ -230,7 +279,7 @@ def _details(story, styles, r):
             ("BACKGROUND", (0,0), (-1,-1), colors.HexColor("#F3F7FA")),
         ]))
         title = (f"Detalhes de {r.start:%H:%M:%S} a {r.end:%H:%M:%S} | "
-                 "Horários estimados. * indica um quadro citado pela IA.")
+                 "Horários estimados. * citado. + instante enviado com resposta.")
         story.append(KeepTogether([Paragraph(title, styles["Small"]), grid]))
 
 
@@ -240,8 +289,10 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
                   Paragraph("Comparação posterior. Os totais originais permanecem intactos. "
                             "A coluna de origem distingue a reprodução do fluxo automático da busca "
                             "complementar, que inclui os trechos sem evento salvo ou barrados pelo filtro. "
-                            "Recuperação indica uma nova tentativa em intervalo menor. Os horários são estimados. "
-                            "Confira o relógio gravado e a sequência original.",
+                            "Recuperação tenta alinhar a leitura aos arquivos do DVR ou preencher lacunas. "
+                            "Quadros mostra capturados / com resposta / com classificação válida. "
+                            "Os totais contam cada segundo amostrado uma vez, sem preencher lacunas. "
+                            "Os horários são estimados. Confira o relógio gravado.",
                             styles["BodyReport"])])
     table = [["Início", "Fim", "Origem", "Antes", "Agora", "Quadros"]]
     for r in results:
@@ -250,10 +301,11 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
         if reading:
             after = reading.transport or status_label(reading.final.status).capitalize()
             if not reading.evaluated:
-                after = "Apenas local"
+                after = "Resposta inválida" if reading.sent else "Apenas local"
         table.append([r.start.strftime("%H:%M:%S"), r.end.strftime("%H:%M:%S"), r.route,
                       status_label(r.old).capitalize() if r.old else "-", after,
-                      str(len(reading.seconds)) if reading else "-"])
+                      (f"{len(reading.seconds)} / {len(reading.sent)} / "
+                       f"{len(reading.sent) if reading.evaluated else 0}") if reading else "-"])
     table = [[Paragraph(escape(value), styles["Small"]) for value in row] for row in table]
     story.append(Table(table, colWidths=[n*cm for n in (1.8,1.8,3.45,3.1,4.0,1.85)],
                        repeatRows=1, style=TableStyle([
@@ -290,5 +342,5 @@ def add_pages(story, styles, camera, results, summary, status_label, event_block
         if not row["confidence"]:
             row["confidence"] = None
         story.append(event_block(row, reading.sheet, styles))
-        if reading.focus and (r.old or reading.final.category != "background_motion" or reading.transport):
+        if reading.local_frames or (reading.focus and (r.old or reading.final.category != "background_motion" or reading.transport)):
             _details(story, styles, r)

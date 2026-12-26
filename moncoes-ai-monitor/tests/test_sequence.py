@@ -23,15 +23,25 @@ def answer(**overrides):
 
 def positive():
     return answer(category=sequence.REMOVAL, movement="exit_with_object",
-                  frame_ids=[1, 2], object_motion="moves_with_person", status="critical", description="Trajetória de teste.")
+                  door="open_or_access", door_id=1, frame_ids=[1, 2], object_motion="moves_with_person", status="critical", description="Trajetória de teste.")
 
 
-def fixture(host, channel, start, end, dest, rotate, *, audit=False):
+def respond(response, result):
+    response.status = "completed"
+    response.output = []
+    response.output_text = result.model_dump_json(exclude={"rule_reference","reasons"}) if result else ""
+
+
+def fixture(host, channel, start, end, dest, rotate, *, audit=False, catalog=(), anchor=None):
     dest.mkdir(exist_ok=True, parents=True)
     out = {}
     for i in range(int((end-start).total_seconds())):
         f = dest / f"{i}.jpg"
-        Image.new("RGB", (160, 90), (25, 60, i*10)).save(f)
+        im = Image.new("RGB", (160, 90), (25, 60, i*10))
+        # Positive fixtures cite seconds 1 and 2. Give them actual local motion.
+        if i in (1, 2):
+            im.paste((220, 160, 100), (i*8, 8, i*8+10, 29))
+        im.save(f)
         out[i] = f
     return out
 
@@ -144,10 +154,10 @@ class ReplayTest(unittest.TestCase):
                 return [tuple(row) for row in conn.execute("SELECT * FROM events")]
         old=snapshot()
         client=Mock()
-        response=client.responses.parse.return_value
+        response=client.responses.create.return_value
         response.service_tier = None
         response.model="test"
-        response.output_parsed=positive()
+        respond(response,positive())
         with patch.object(report,"_event_image",return_value=None),patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",return_value=self.gate), \
              patch.object(sequence,"OpenAI",return_value=client),patch.object(report.requests,"post") as post, \
              patch.object(monitor,"save_record") as save,patch.object(monitor,"notify_if_critical") as notify:
@@ -158,7 +168,7 @@ class ReplayTest(unittest.TestCase):
             post.assert_not_called()
             save.assert_not_called()
             notify.assert_not_called()
-            req=client.responses.parse.call_args.kwargs
+            req=client.responses.create.call_args.kwargs
             self.assertIs(req["store"],False)
             self.assertTrue(any(e.get("detail")=="high" for e in req["input"][1]["content"]))
             self.assertFalse(list(common.TMP_DIR.iterdir()))
@@ -222,12 +232,12 @@ class ReplayTest(unittest.TestCase):
         client = Mock()
         error = RuntimeError("SECRET")
         error.status_code = 429
-        client.responses.parse.side_effect = error
+        client.responses.create.side_effect = error
         with patch.object(sequence, "capture", fixture), patch.object(
                 sequence, "inspect_frames", return_value=self.gate), patch.object(
                 sequence, "OpenAI", return_value=client):
             summary, parts = daily_review.run(self.request, [], monitor.CAMERAS, self.root)
-        self.assertEqual(client.responses.parse.call_count, 1)
+        self.assertEqual(client.responses.create.call_count, 1)
         self.assertIn("IA / HTTP 429", summary)
         self.assertNotIn("SECRET", summary + str(parts))
         self.assertNotIn("RTSP", summary)
@@ -235,11 +245,11 @@ class ReplayTest(unittest.TestCase):
     def test_detail_is_not_another_instant_and_carrying_is_not_exit(self):
         end = self.start+timedelta(seconds=5)
         client = Mock()
-        response = client.responses.parse.return_value
+        response = client.responses.create.return_value
         response.service_tier = None
         response.model = "test"
-        response.output_parsed = answer(category="normal_activity", movement="carrying",
-            object_motion="moves_with_person", frame_ids=[1,2])
+        respond(response, answer(category="normal_activity", movement="carrying",
+            object_motion="moves_with_person", frame_ids=[1,2]))
         with patch.object(sequence, "capture", fixture), patch.object(
                 sequence, "inspect_frames", return_value=self.gate), patch.object(
                 sequence, "OpenAI", return_value=client):
@@ -249,7 +259,7 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(reading.seconds), 5)
         self.assertEqual(len(reading.focus), 5)
         self.assertEqual(sequence.focus_views(self.cam, "101", 2, reading.focus, self.root), {})
-        req = client.responses.parse.call_args.kwargs["input"][1]["content"]
+        req = client.responses.create.call_args.kwargs["input"][1]["content"]
         self.assertEqual(len([e for e in req if e["type"] == "input_image"]), 2)
         self.assertEqual([e["text"] for e in req if e["type"] == "input_text"][1:],
                          ["Detalhe cronológico da porta","Contexto geral"])
@@ -309,9 +319,9 @@ class ReplayTest(unittest.TestCase):
             con.execute("DROP TABLE IF EXISTS gate_notices")
         images=fixture("",3,self.start,self.start+timedelta(seconds=12),self.root,0)
         client=Mock()
-        response=client.responses.parse.return_value
+        response=client.responses.create.return_value
         response.service_tier=None
-        response.output_parsed=self.crossing(after=11)
+        respond(response,self.crossing(after=11))
         with patch.object(monitor,"MODE","observe"),patch.object(monitor,"capture_live_frames",
              return_value=list(images.values())) as capture,patch.object(monitor,"inspect_frames",
              side_effect=[sequence.PrefilterDecision(False)]*2+[self.gate]),patch.object(
@@ -319,7 +329,7 @@ class ReplayTest(unittest.TestCase):
              return_value=True) as post,patch.object(monitor,"notify_if_critical") as webhook:
             self.assertTrue(monitor.process_event("100",3,when))
             self.assertEqual(capture.call_args.kwargs["count"],12)
-            self.assertEqual(client.responses.parse.call_count,1)
+            self.assertEqual(client.responses.create.call_count,1)
             payload = post.call_args.args[0]
             self.assertTrue(payload["notify_external"])
             self.assertEqual(payload["status"],"potential_occurrence")
@@ -460,7 +470,7 @@ class ReplayTest(unittest.TestCase):
         with patch.object(sequence,"_decode",side_effect=decode):
             frames=sequence.capture("test",1,self.start,self.start+timedelta(seconds=6),self.root,0)
         self.assertEqual(sorted(frames),list(range(6)))
-        hit=positive().model_copy(update=dict(frame_ids=[2,3]))
+        hit=positive().model_copy(update=dict(frame_ids=[2,3],door_id=2))
         self.assertEqual(sequence.check(hit,frames,self.gate,6)[0].status,"uncertain")
 
     def test_portal_switch_does_not_enable_general_production(self):
@@ -536,13 +546,13 @@ class ReplayTest(unittest.TestCase):
 
     def test_no_fallback_spending_for_audit(self):
         client=Mock()
-        client.responses.parse.return_value.output_parsed=None
-        client.responses.parse.return_value.service_tier=None
+        respond(client.responses.create.return_value,None)
+        client.responses.create.return_value.service_tier=None
         with patch.object(sequence,"OpenAI",return_value=client):
             with self.assertRaises(sequence.AnalysisError):
                 sequence.classify(self.cam,fixture("",1,self.start,self.start+timedelta(seconds=4),
                     self.root,0),audit=True)
-        self.assertEqual(client.responses.parse.call_count,1)
+        self.assertEqual(client.responses.create.call_count,1)
 
     def test_no_gate_alarm_from_unrelated_room_view(self):
         ans=answer(category="garage_gate_open",status="critical",frame_ids=[0,15])
@@ -599,11 +609,11 @@ class ReplayTest(unittest.TestCase):
 
     def _client(self,result):
         client=Mock()
-        response=client.responses.parse.return_value
+        response=client.responses.create.return_value
         response.service_tier="default"
         response.model="gpt-6-luna"
         response.usage=Mock(input_tokens=2100,output_tokens=200,input_tokens_details=None,output_tokens_details=None)
-        response.output_parsed=result
+        respond(response,result)
         return client
 
     def test_live_gate_push_and_usage_despite_history_overrun(self):
@@ -629,7 +639,7 @@ class ReplayTest(unittest.TestCase):
             replay=crossings.inspect(monitor.CAMERAS["100"]["channels"]["3"],
                      list(frames.values()),self.root/"review.jpg",audit=True)
             self.assertIn("Limite preventivo",replay.description)
-            client.responses.parse.assert_called_once()
+            client.responses.create.assert_called_once()
         with common.db() as con:
             row=con.execute("SELECT input_tokens,output_tokens FROM ai_usage WHERE stage='gate'").fetchone()
             self.assertEqual(tuple(row),(2100,200))
@@ -648,7 +658,7 @@ class ReplayTest(unittest.TestCase):
             self.assertTrue(gap.evaluated)
             replay=sequence.review(self.cam,"test","101",1,self.start,end,self.root,audit=True)
             self.assertFalse(replay.evaluated)
-            self.assertEqual(client.responses.parse.call_count,2)
+            self.assertEqual(client.responses.create.call_count,2)
         with common.db() as con:
             self.assertEqual(con.execute("SELECT SUM(input_tokens) FROM ai_usage WHERE stage='sequence'").fetchone()[0],4200)
 
@@ -670,7 +680,7 @@ class ReplayTest(unittest.TestCase):
                 patch.object(monitor,"publish_portal_event"),patch.object(monitor,"notify_if_critical") as alert:
             self.assertTrue(monitor.process_event("101",1,self.start,end,"poll"))
             alert.assert_called_once()
-            client.responses.parse.assert_called_once()
+            client.responses.create.assert_called_once()
 
     def test_live_no_budget_dependency_and_no_extra_replay_when_history_missing(self):
         import allowance
@@ -681,3 +691,301 @@ class ReplayTest(unittest.TestCase):
             with self.assertRaises(allowance.Limit):
                 with allowance.reserve("new",*allowance.ROOM,**kwargs):
                     self.fail()
+
+    def test_incomplete_preserves_all_samples_and_records_usage_before_validation(self):
+        import allowance
+        client = self._client(positive())
+        response = client.responses.create.return_value
+        response.status = "incomplete"
+        response.incomplete_details = Mock(reason="max_output_tokens")
+        response.output_text = '{"description":"SECRET'
+        response.usage.output_tokens = 1800
+        response.usage.output_tokens_details = Mock(reasoning_tokens=1799)
+        when = self.start+timedelta(minutes=21)
+        req = (*self.request[:2], when, when+timedelta(seconds=8))
+        with patch.object(sequence,"capture",fixture), patch.object(sequence,"inspect_frames",
+                return_value=self.gate), patch.object(sequence,"OpenAI",return_value=client):
+            summary, rows = daily_review.run(req, [], monitor.CAMERAS, self.root)
+        reading = rows[0].reading
+        self.assertFalse(reading.evaluated)
+        self.assertTrue(reading.sheet.is_file())
+        self.assertEqual(len(reading.local_frames),8)
+        self.assertIn("max_output_tokens",reading.failure)
+        self.assertNotIn("SECRET",str(rows))
+        self.assertIn("8/8 segundos com imagem recuperada",summary)
+        self.assertIn("0/8 com classificação válida",summary)
+        self.assertGreater(len(reading.sent),0)
+        self.assertEqual(client.responses.create.call_count,1)
+        self.assertIn("1799 de raciocínio",allowance.run_totals(0)[0])
+        self.assertIn("3900 tokens",allowance.run_totals(0)[0])
+        self.assertEqual(len(list(common.EVIDENCE_DIR.glob(
+            f"*/101_1_{when:%Y%m%d%H%M%S}_recheck/*.jpg"))),8)
+        self.assertEqual(reading.final.status,"uncertain")
+
+    def test_partial_failure_live_saves_frames_no_rebill_no_critical(self):
+        client = self._client(positive())
+        response = client.responses.create.return_value
+        response.output_text = '{"incomplete":'
+        when = self.start+timedelta(minutes=33)
+        with patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",
+                return_value=self.gate),patch.object(sequence,"OpenAI",return_value=client),\
+             patch.object(monitor,"publish_portal_event"),patch.object(monitor,"notify_if_critical") as push:
+            self.assertTrue(monitor.process_event("101",1,when,when+timedelta(seconds=9),"poll"))
+            client.responses.create.assert_called_once()
+            push.assert_not_called()
+        with common.db() as con:
+            row = con.execute("SELECT * FROM events").fetchone()
+            self.assertEqual(row["final_status"],"uncertain")
+            self.assertTrue(row["needs_human_review"])
+            self.assertIn("JSON inválido",row["description"])
+            self.assertTrue(Path(row["evidence_path"]).is_file())
+        samples=list(common.EVIDENCE_DIR.glob(f"*/101_1_{when:%Y%m%d%H%M%S}_monitor/*.jpg"))
+        self.assertEqual(len(samples),9)
+        self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in samples))
+
+    def test_refusal_truncation_and_bad_fields_are_distinct_and_redacted(self):
+        from types import SimpleNamespace as Obj
+        import visual_api
+        cases = [
+            (dict(output=[Obj(content=[Obj(type="refusal",refusal="SECRET")])]), "recusada"),
+            (dict(status="incomplete",incomplete_details=Obj(reason="content_filter")), "content_filter"),
+            (dict(status="incomplete",incomplete_details=Obj(reason="SECRET")), "motivo não informado"),
+            (dict(status="failed",error=Obj(code="SECRET")), "sem código"),
+            (dict(output_text=""), "vazia"),
+            (dict(output_text='{"a": "SECRET"}'), "campos incompatíveis"),
+            (dict(output_text="SECRET"), "JSON inválido")]
+        for changes,reason in cases:
+            r = Obj(**{**dict(status="completed", output=[],output_text=""), **changes})
+            with self.subTest(reason=reason), self.assertRaises(sequence.AnalysisError) as error:
+                visual_api.decode(r,sequence.SequenceAnalysis)
+            self.assertIn(reason,str(error.exception))
+            self.assertNotIn("SECRET",str(error.exception))
+
+    def test_real_sdk_mock_transport_and_compact_schema(self):
+        import json
+        try:
+            import httpx2 as httpx  # OpenAI SDK 3
+        except ImportError:
+            import httpx
+        from openai import OpenAI
+        received = []
+        def serve(request):
+            received.append(json.loads(request.content))
+            item = positive().model_dump_json(exclude={"rule_reference","reasons"})
+            return httpx.Response(200, json=dict(id="resp_mock",object="response",created_at=1,
+                model="offline",status="completed",output=[dict(type="message",id="msg_mock",
+                status="completed",role="assistant",content=[dict(type="output_text",text=item,
+                annotations=[])])],usage=dict(input_tokens=300,output_tokens=100,total_tokens=400,
+                input_tokens_details=dict(cached_tokens=42),output_tokens_details=dict(reasoning_tokens=10))))
+        with OpenAI(api_key="test",base_url="https://example.invalid/v1",
+                http_client=httpx.Client(transport=httpx.MockTransport(serve), trust_env=False)) as api,\
+             patch.object(sequence,"OpenAI",return_value=api),patch.dict(os.environ,MONCOES_SEQUENCE_REASONING="low"):
+            f = fixture("",1,self.start,self.start+timedelta(seconds=5),self.root,0)
+            hit = sequence.classify(self.cam, f, audit=True, focus=f)
+        self.assertEqual(hit.category,sequence.REMOVAL)
+        self.assertEqual(len(received),1)
+        data = received[0]
+        self.assertEqual(data["max_output_tokens"],1800)
+        self.assertEqual(data["reasoning"]["effort"],"low")
+        self.assertFalse(data["store"])
+        fmt = data["text"]["format"]
+        self.assertTrue(fmt["strict"])
+        self.assertFalse(fmt["schema"]["additionalProperties"])
+        self.assertNotIn("reasons",fmt["schema"]["properties"])
+        self.assertNotIn("rule_reference",fmt["schema"]["properties"])
+        with common.db() as con:
+            usage=con.execute("SELECT input_tokens,cached_input_tokens,output_tokens,reasoning_tokens FROM ai_usage").fetchone()
+            self.assertEqual(tuple(usage),(300,42,100,10))
+
+    def test_motion_sampling_keeps_both_sides_not_credited_for_unseen_ids(self):
+        import vision
+        frames = {}
+        for k in range(20):
+            img=Image.new("RGB",(180,100),"grey")
+            if 13 <= k <= 16:
+                img.paste("white",(12*(k-12),20,12*(k-12)+10,36))
+            f=self.root/f"sample-{k}.jpg"
+            img.save(f)
+            frames[k]=f
+        keep = vision.detail_ids(frames)
+        self.assertTrue({0,12,13,14,15,16,17,19}.issubset(keep))
+        self.assertLess(len(keep),20)
+        _,sent = sequence.panels(frames,frames,self.root)
+        hidden = next(k for k in frames if k not in sent)
+        client = self._client(positive().model_copy(update={"frame_ids":[hidden,13],"door_id":13}))
+        with patch.object(sequence,"OpenAI",return_value=client), self.assertRaises(
+                sequence.AnalysisError) as err:
+            sequence.classify(self.cam,frames,focus=frames)
+        self.assertIn("referência",str(err.exception))
+        self.assertNotIn(hidden,err.exception.sent)
+        self.assertEqual(client.responses.create.call_count,1)
+
+    def test_no_exit_without_visible_door_evidence(self):
+        frames = fixture("",1,self.start,self.start+timedelta(seconds=6),self.root,0)
+        for d in [dict(door="unclear"),dict(door_id=5),dict(door_id=-1)]:
+            result,_=sequence.check(positive().model_copy(update=d),frames,self.gate,6)
+            self.assertEqual(result.status,"uncertain")
+            self.assertNotEqual(result.category,sequence.REMOVAL)
+
+    def test_anchored_404_clips_preroll_and_end_and_no_double_count(self):
+        end = self.start + timedelta(seconds=10)
+        left = self.start - timedelta(seconds=3)
+        right = end + timedelta(seconds=1)
+        attempts = []
+        def indexed(feed, dest, seconds, rotate):
+            attempts.append(seconds)
+            if left.strftime("%Y_%m_%d_%H_%M_%S").encode() not in feed:
+                raise sequence.PlaybackError("DVR / RTSP 404")
+            return fixture("",1,left,right,dest,0)
+        with patch.object(daily_review,"indexed_ranges",return_value=[(left,right)]*2),\
+             patch.object(sequence,"_decode",side_effect=indexed),patch.object(
+             sequence,"inspect_frames",return_value=self.gate),patch.object(
+             sequence,"classify",return_value=answer()) as call:
+            summary,results = daily_review.run((*self.request[:3],end),[],monitor.CAMERAS,self.root)
+        self.assertEqual(attempts,[10,14])
+        self.assertEqual(call.call_count,1)
+        self.assertEqual([f.name for f in call.call_args.args[1].values()],[f"{n}.jpg" for n in range(3,13)])
+        self.assertEqual(results[-1].reading.seconds,list(range(10)))
+        self.assertIn("10/10 segundos com imagem recuperada",summary)
+        self.assertIn("1 retorno(s) RTSP 404",summary)
+
+    def test_indexed_missing_gap_no_blind_404_halves(self):
+        end = self.start+timedelta(seconds=20)
+        r = daily_review.Result(self.start,end,None,failure="DVR / RTSP 404")
+        files=[(end+timedelta(seconds=30),end+timedelta(seconds=41))]
+        self.assertEqual(list(daily_review.indexed_retry(r,files)),[])
+        self.assertEqual(len(list(daily_review.indexed_retry(r,[]))),2)
+        with patch.object(sequence,"_decode") as decode, self.assertRaises(ValueError):
+            sequence.capture("test",1,self.start,end,self.root,0,audit=True,
+                             anchor=(self.start-timedelta(seconds=30),end))
+        decode.assert_not_called()
+
+    def test_gate_local_priority_wide_motion_over_side_and_dedup(self):
+        import crossings
+        def row(i,side=False):
+            path=self.root/f"gate-{i}.jpg"
+            sheet=Image.new("RGB",(640,360),"gray")
+            x=100 if side else 210
+            for j in range(4):
+                left=x+320*(j%2)+j*10
+                y=30+180*(j//2)
+                sheet.paste("white",(left,y,left+18,y+50))
+            sheet.save(path)
+            return dict(dvr="100",channel=3,event_key=str(i),
+                        started_at=(self.start+timedelta(seconds=i)).isoformat(),
+                        description="Uma pessoa atravessa a abertura no portão.",
+                        category="uncertain_context",evidence_path=str(path),error=None)
+        side,wide,duplicate = row(60,True),row(20),row(22)
+        sel = crossings.select([side,wide,duplicate])
+        self.assertIn(sel[0][0]["event_key"],{"20","22"})
+        self.assertEqual(sum(r["event_key"] in ("20","22") for r,_ in sel),1)
+        self.assertGreater(crossings.local_rank(Path(wide["evidence_path"])),
+                           crossings.local_rank(Path(side["evidence_path"])))
+        neg = dict(side, description="Não há pessoa atravessando o portão.")
+        self.assertFalse(crossings.select([neg]))
+        self.assertFalse(crossings.select([dict(side,description="Uma pessoa atravessa a passagem estreita.")]))
+        self.assertLessEqual(len(crossings.select([row(i*20) for i in range(12)])),6)
+
+    def test_gate_invalid_result_saves_media_and_stops_further_api_on_429(self):
+        import crossings
+        rows = [dict(event_key=f"g{i}", dvr="100",channel=3,category="normal_activity",
+                     description="Uma pessoa sai pelo portão para a rua.",error=None,
+                     started_at=(self.start+timedelta(seconds=i*30)).isoformat(),ended_at=None,
+                     evidence_path=None) for i in range(4)]
+        evidence=[]
+        error=RuntimeError("SECRET")
+        error.status_code=429
+        client=Mock()
+        client.responses.create.side_effect=error
+        with patch.object(sequence,"capture",fixture),patch.object(crossings,"OpenAI",return_value=client),\
+             patch.object(crossings,"admin_push") as push:
+            results=crossings.recheck(rows, monitor.CAMERAS, self.root,evidence)
+        self.assertEqual(len(results),2)
+        self.assertEqual(len(evidence),2)
+        self.assertTrue(all(sheet.is_file() for _,_,sheet,_ in evidence))
+        self.assertTrue(all("429" in value and "SECRET" not in value for value in results.values()))
+        client.responses.create.assert_called_once()
+        push.assert_not_called()
+
+    def test_live_local_second_look_requires_person_not_just_motion(self):
+        import crossings
+        when = common.now_local().replace(microsecond=0)
+        paths = []
+        for n in range(12):
+            p = self.root/f"gate{n}.jpg"
+            img = Image.new("RGB", (320,180), "grey")
+            if n in (7,8):
+                img.paste("white", (210,35,228,99))
+            img.save(p)
+            paths.append(p)
+        no = sequence.PrefilterDecision(False)
+        with patch.object(monitor,"capture_live_frames",return_value=paths),patch.object(
+                monitor,"inspect_frames",side_effect=[no]*4+[no]*3+[self.gate]) as detect,patch.object(
+                monitor,"publish_portal_event"),patch.object(crossings,"admin_push",return_value=False),patch.object(
+                crossings,"classify",return_value=self.crossing(after=11)) as paid:
+            self.assertTrue(monitor.process_event("100",3,when))
+            paid.assert_not_called()
+            self.assertTrue(monitor.process_event("100",3,when+timedelta(seconds=60)))
+            self.assertFalse(detect.call_args.args[1]["prefilter_gate_watch"])
+            self.assertLessEqual(len(detect.call_args.args[0]),4)
+            paid.assert_called_once()
+            self.assertLessEqual(len(paid.call_args.args[1]),6)
+            self.assertTrue({6,7}.issubset(paid.call_args.args[1]))
+
+    def test_gate_missing_interior_seconds_cannot_confirm_exit(self):
+        import crossings
+        frames=fixture("",3,self.start,self.start+timedelta(seconds=4),self.root,0)
+        del frames[2]
+        with patch.object(crossings,"classify",return_value=self.crossing()):
+            result=crossings.inspect({},frames,self.root/"contact.jpg",audit=True)
+        self.assertEqual(result.status,"uncertain")
+        self.assertNotEqual(result.category,crossings.PED)
+        self.assertTrue(result.needs_human_review)
+
+    def test_distinct_counts_when_valid_and_invalid_reads_overlap(self):
+        when = self.start
+        def review(*args,**kw):
+            first = args[4] == when
+            return sequence.Reading(self.gate,answer(),list(range(20)),[],[],self.root/"mock",
+                evaluated=not first,sent=(0,1,19),failure="IA / resposta vazia" if first else "")
+        with patch.object(sequence,"review",side_effect=review):
+            summary,_ = daily_review.run((*self.request[:3],when+timedelta(seconds=39)),[],
+                                         monitor.CAMERAS,self.root)
+        self.assertIn("39/39 segundos com imagem recuperada",summary)
+        self.assertIn("5/39 com imagem enviada",summary)
+        self.assertIn("3/39 com classificação válida",summary)
+        self.assertIn("36 s com imagens apenas",summary)
+
+    def test_live_404_uses_original_catalogue_without_extra_http_requests(self):
+        a = self.start
+        b = a + timedelta(seconds=10)
+        c = b + timedelta(seconds=1)
+        d = a + timedelta(seconds=20)
+        raw=[]
+        reply="found=2\n" + "".join(
+            f"items[{j}].StartTime={x:%Y-%m-%d %H:%M:%S}\nitems[{j}].EndTime={y:%Y-%m-%d %H:%M:%S}\n"
+            for j,(x,y) in enumerate([(a,b),(c,d)]))
+        with patch.object(monitor,"api_get",side_effect=["result=1","OK",reply,"OK","OK"]) as api:
+            merged=monitor.search_motion("test",1,a,d,raw_files=raw)
+        self.assertEqual(len(merged),1)
+        self.assertEqual(raw,[(a,b),(c,d)])
+        def decoder(feed,dest,n,rotate):
+            if n==20:
+                raise sequence.PlaybackError("DVR / RTSP 404")
+            return fixture("",1,a,a+timedelta(seconds=n),dest,0)
+        with patch.object(sequence,"_decode",side_effect=decoder) as decode:
+            frames=sequence.capture("test",1,a,d,self.root,0,catalog=raw)
+            self.assertEqual(len(frames),19)
+            self.assertNotIn(10,frames)
+            self.assertFalse(sequence.supported_motion(frames,[9,11]))
+        self.assertEqual(api.call_count,5)
+        self.assertEqual(decode.call_count,3)
+
+    def test_token_subtotal_counts_each_stage_once(self):
+        import allowance
+        for stage in ["daily_recheck","gate_recheck","sequence","gate"]:
+            common.record_ai_usage(model="mock",stage=stage,service_tier=None,input_tokens=100,
+                                   cached_input_tokens=35,output_tokens=20,reasoning_tokens=6)
+        lines=allowance.run_totals(0)
+        self.assertEqual(len(lines),3)
+        self.assertIn("2 chamadas | 240 tokens",lines[-1])

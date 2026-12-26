@@ -438,20 +438,21 @@ def _event_block(row, image_path: Path | None, styles):
     return KeepTogether(body)
 
 
-def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=()):
+def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=(), *, rechecking=False):
     items = crossings.candidates(rows,cameras)
     story.extend([PageBreak(),Paragraph("Passagens a pé na garagem",styles["Section"]),
         Paragraph(f"{len(items)} registro(s) para conferência em todo o período. "
                   "A passagem estreita é de pedestres. Verifique o sentido e a travessia pelo vão grande. "
                   "A lista inclui candidatos e pode mostrar o mesmo episódio em câmeras diferentes. "
                   "A revisão posterior não gera alertas.", styles["BodyReport"])])
-    if reviews:
+    if reviews or rechecking:
         valid = [ans for _, ans, _, _ in evidence if isinstance(ans,crossings.Crossing)]
         passages = [a for a in valid if a.category == crossings.PED and a.status=="potential_occurrence"]
         exits = sum(a.direction=="out" for a in passages)
         entries = sum(a.direction=="in" for a in passages)
-        caption = (f"{len(reviews)} tentativas de revisão. {len(valid)} classificações estruturadas válidas. "
-                   + (f"Possíveis travessias do vão grande a pé em {exits} saída(s) e {entries} entrada(s)."
+        caption = (f"{len(reviews)} selecionado(s) para revisão. {len(valid)} classificações válidas. "
+                   f"{len(items)-len(valid)} sem nova classificação válida. "
+                   + (f"Na amostra, {exits} possível(is) saída(s) e {entries} entrada(s) a pé pelo vão grande."
                       if valid else "Sem classificação válida para concluir qual passagem foi usada."))
         story.append(Paragraph(caption,styles["BodyReport"]))
     for row, ans, sheet, source in evidence:
@@ -542,7 +543,8 @@ def _build(period, recheck, report_tmp):
     if recheck:
         usage_start = allowance.run_start()
         summary, comparisons = daily_review.run(request, rows, cameras, report_tmp)
-        reviews = crossings.recheck(rows,cameras,report_tmp,gate_evidence)
+        hold = next((r.reading.failure for r in comparisons if r.reading and r.reading.fatal), "")
+        reviews = crossings.recheck(rows,cameras,report_tmp,gate_evidence,hold=hold)
         suffix = f"_reanalise_{request[2]:%Y%m%d_%H%M}_{report_tmp.name[-8:]}"
     output = REPORT_DIR / f"relatorio_{period}_{now_local():%Y%m%d_%H%M%S}{suffix}.pdf"
 
@@ -687,7 +689,7 @@ def _build(period, recheck, report_tmp):
     if recheck:
         metrics = allowance.run_totals(usage_start)+metrics
         print("\n".join(metrics),flush=True)
-    add_gate_index(story, styles, rows, cameras, reviews, metrics,gate_evidence)
+    add_gate_index(story, styles, rows, cameras, reviews, metrics,gate_evidence, rechecking=bool(recheck))
     review_title = "Ocorrências para revisão" + (" no histórico original" if recheck else "")
     if highlights:
         story.extend([PageBreak(), Paragraph(review_title, styles["Section"])])

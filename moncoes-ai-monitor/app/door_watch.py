@@ -84,7 +84,7 @@ def follow(dvr,channel,until,process,lookup):
             cuts = [a,*edges[:6],b]
             for x,y in zip(cuts,cuts[1:]):
                 for left,right in sequence.spans(x,y):
-                    process(dvr,channel,left,right,"door_watch")
+                    process(dvr,channel,left,right,"door_watch",catalog=files)
         with db() as con:
             con.execute("UPDATE door_windows SET scanned=? WHERE camera=? AND opened=?",
                         (finish.isoformat(),camera,key))

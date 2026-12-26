@@ -13,28 +13,26 @@ from PIL import Image
 
 import allowance
 import vision
-from ai import Analysis, _record_response_usage, camera_context
+import visual_api
+from ai import Analysis, camera_context
 from common import data_url, db, get_state, make_contact_sheet, now_local, set_state
 from sequence import uncertain, SYSTEM_SEQUENCE
 
 log = logging.getLogger("moncoes-monitor")
 PED = "pedestrian_garage_access"
 DIRECTION = {"out":"Saída a pé", "in":"Entrada a pé", "unknown":"Sentido incerto"}
-PROMPT = """Para pedestres determine o vão realmente
-atravessado, o lado de origem e de destino. vehicle = vão largo de automóveis.
-side = passagem estreita lateral AUTORIZADA, mesmo junto das grades. Na vista
-frontal essa passagem fica à esquerda do portão grande. Exija a abertura
-efetiva do portão largo no trajeto. Se ele está fechado e a lateral aberta,
-o movimento pela lateral é regular. Uma câmera interna que não mostra o
-limiar não confirma a passagem. Usar só a lateral é
-normal_activity, nunca pedestrian_garage_access. Se houver dúvida, unknown. A posição esquerda/direita da tela não determina a direção.
-Use out somente da garagem para a rua e in no sentido inverso. Uma pessoa perto
-da grade, caminhando na calçada, entrando num carro ou sumindo do quadro não
-basta. Atravessar exige pedestre a pé em lados opostos do mesmo vão em IDs
-distintos. Cite before e after ou -1 se ausentes. Não ligue pessoas diferentes.
-Para passagem a pé use pedestrian_garage_access, sem concluir infração ou
-identidade. Preserve riscos independentes mais graves. Não calcule tempo de
-portão aberto sem medidas confiáveis."""
+PROMPT = """Identifique o vão e o sentido. side é a passagem estreita autorizada
+(à esquerda na frontal), mesmo junto à grade. vehicle só no vão largo dos carros
+visivelmente aberto. Procure a mesma trajetória a pé em lados opostos desse vão
+em IDs distintos. Cite before e after (-1 se ausentes). out da garagem para a rua,
+in no inverso. A posição na tela não determina sentido. Proximidade, calçada,
+sumir, entrar no carro ou vista interna sem limiar não bastam. Na dúvida unknown.
+Só a lateral = normal_activity. Travessia a pé pelo vão largo = pedestrian_garage_access.
+Preserve riscos independentes. IDs indicam ordem, não duração. Não deduza segundos."""
+
+
+class GateFailure(Analysis):
+    fatal: bool = False
 
 
 class Crossing(Analysis):
@@ -50,9 +48,27 @@ def enabled(cam):
     return "GARAGE_PEDESTRIAN" in cam.get("rules", [])
 
 
+def gate_details(paths, folder):
+    """Second local look at the wide opening when full-frame SSD found nobody."""
+    frames = dict(enumerate(paths))
+    peak, after = max(vision.scores(frames, vision.VEHICLE_VIEW), default=(0, 0))
+    if peak < .14:
+        return []
+    folder.mkdir(parents=True, exist_ok=True)
+    details = []
+    for n in range(max(0,after-2),min(len(paths),after+2)):
+        path = folder / f"wide-{n}.jpg"
+        with Image.open(paths[n]) as im:
+            im.crop(tuple(round(c*s) for c,s in zip(vision.VEHICLE_VIEW,im.size*2))).save(
+                path, quality=90)
+        details.append(path)
+    return details
+
+
 def check(answer, frames):
     # Other safety hazards must not be suppressed by a pedestrian near the gate.
-    if answer.status == "critical" and answer.category != PED:
+    if answer.status == "critical" and answer.category not in (
+            PED, "normal_activity", "background_motion", "uncertain_context"):
         return answer.model_copy(update={"needs_human_review": True})
     if answer.opening == "side" and answer.category in (PED,"normal_activity","background_motion","uncertain_context"):
         return answer.model_copy(update=dict(status="normal", category="normal_activity",
@@ -61,12 +77,15 @@ def check(answer, frames):
     if answer.category not in (PED,"normal_activity","uncertain_context","background_motion"):
         return answer
     if not (answer.foot_crossing or answer.category == PED):
+        if answer.status == "critical":
+            return answer.model_copy(update=uncertain("Gravidade incompatível. Conferir a gravação.").model_dump())
         return answer
     a,b = answer.before,answer.after
     supported = (answer.foot_crossing and answer.vehicle_open_visible and a in frames and b in frames and a < b
                  and frames[a].read_bytes() != frames[b].read_bytes())
     if not supported or answer.direction == "unknown" or answer.opening != "vehicle":
-        return uncertain("Travessia, vão ou sentido inconclusivo. Revisar a gravação.")
+        return answer.model_copy(update=uncertain(
+            "Travessia, vão ou sentido inconclusivo. Revisar a gravação.").model_dump())
     return answer.model_copy(update=dict(
         category=PED, status="potential_occurrence", needs_human_review=True,
         description=f"{DIRECTION[answer.direction]} pelo vão veicular (IDs {a} e {b}). " + answer.description[:220],
@@ -80,39 +99,39 @@ def classify(cam, frames, path, *, audit=False):
     model = os.getenv("MONCOES_AI_TRIAGE_MODEL","gpt-6-luna")
     sheet = vision.grid(frames, path, 2, 448, 252)
     with allowance.reserve(model,*allowance.GATE,audit=audit):
-        response = OpenAI(timeout=65.0,max_retries=0).responses.parse(
-            model=model, store=False, text_format=Crossing,
-            input=[{"role":"system","content":SYSTEM_SEQUENCE},
-                   {"role":"user","content":[
-                       {"type":"input_text","text":PROMPT+"\n"+camera_context(cam)},
-                       {"type":"input_image","image_url":data_url(sheet),"detail":"high"}]}],
-            reasoning={"effort":os.getenv("MONCOES_AI_TRIAGE_REASONING","none")},
-            service_tier=os.getenv("MONCOES_AI_SERVICE_TIER","default"),
-            prompt_cache_key=os.getenv("MONCOES_AI_CACHE_KEY","moncoes-ai-monitor"),
-            max_output_tokens=allowance.GATE[1])
-        _record_response_usage(response,"gate_recheck" if audit else "gate",model)
-    if response.output_parsed is None:
-        return uncertain("Sem resposta estruturada sobre o portão.")
-    return check(response.output_parsed, frames)
+        answer = visual_api.request(
+            OpenAI(timeout=65.0,max_retries=0), Crossing, model=model,
+            stage="gate_recheck" if audit else "gate", instructions=SYSTEM_SEQUENCE,
+            content=[{"type":"input_text","text":PROMPT+"\n"+camera_context(cam)},
+                     {"type":"input_image","image_url":data_url(sheet),"detail":"high"}],
+            effort=os.getenv("MONCOES_AI_TRIAGE_REASONING","none"), limit=allowance.GATE[1])
+    return check(answer, frames)
 
 
-def inspect(cam, paths, out, *, audit=False):
-    frames = dict(enumerate(paths))
-    chosen = {n:frames[n] for n in vision.sample(frames)}
+def inspect(cam, paths, out, *, audit=False, frontal=False, hold=""):
+    frames = paths if isinstance(paths, dict) else dict(enumerate(paths))
+    chosen = {n:frames[n] for n in vision.sample(frames, box=vision.VEHICLE_VIEW if frontal else None)}
     try:
+        if hold:
+            raise sequence.AnalysisError("IA suspensa após " + hold)
         result = classify(cam, chosen, out.parent/"gate-grid.jpg",audit=audit)
-    except allowance.Limit as exc:
-        result = uncertain(f"{exc}. Conferir imagens do portão sem avaliação da IA.")
     except Exception as exc:
-        if audit:
-            raise
-        log.warning("Avaliação de portão indisponível (%s)", type(exc).__name__)
-        result = uncertain("Análise do portão indisponível. Conferir as imagens.")
+        known = isinstance(exc, (allowance.Limit, sequence.AnalysisError))
+        reason = str(exc) if known else "IA / " + type(exc).__name__
+        log.warning("Avaliação do portão indisponível (%s)", reason)
+        result = GateFailure(**uncertain(
+            f"{reason}. Conferir imagens do portão sem avaliação da IA.").model_dump(),
+            fatal=isinstance(exc, sequence.AnalysisError) and exc.fatal)
+    if isinstance(result, Crossing) and result.category == PED:
+        if (result.before not in chosen or result.after not in chosen or
+                not all(t in frames for t in range(result.before, result.after+1))):
+            result = result.model_copy(update=uncertain(
+                "Há lacunas entre os lados do portão. Conferir o trecho original.").model_dump())
     # The portal and historical reports expect a standard 2x2 evidence sheet.
     keep = set()
     if isinstance(result,Crossing):
         keep = {n for n in (result.before,result.after) if n in chosen}
-    for n in (min(chosen),max(chosen),*chosen):
+    for n in (min(chosen),max(chosen),*vision.sample(chosen,4),*chosen):
         if len(keep) < 4:
             keep.add(n)
     make_contact_sheet([chosen[n] for n in sorted(keep)], out)
@@ -177,56 +196,106 @@ def candidates(rows, cameras):
         desc = (row["description"] or "").lower()
         if desc.startswith("uso da passagem lateral destinada"):
             continue
-        if (row["category"] == PED or
-                re.search(r"pedestre|a pé|passagem (lateral|estreita)|atravess|pessoa.{0,50}(portão|vão|grade)",desc)):
+        if (row["category"] == PED or desc.startswith("ia /") or
+                re.search(r"pedestre|a pé|passagem (lateral|estreita)|atravess|"
+                          r"(?:pessoa|alguém|indivíduo).{0,90}(?:portão|vão|grade|garagem|acesso|rua|calçada)|"
+                          r"(?:portão|garagem|vão).{0,70}(?:pessoa|alguém|indivíduo)", desc)):
             found.append(row)
     return found
 
 
+def frontal(row):
+    return str(row["dvr"]) == "100" and int(row["channel"]) == 3
+
+
 def priority(row):
-    """Rank only for review. A text match cannot decide a crossing."""
+    """Only a selection hint. Negated mentions, sidewalks and side doors rank last."""
     desc = (row["description"] or "").lower()
-    person = re.search(r"\b(pessoas?|pedestres?|alguém|a pé)\b",desc)
-    negative = re.search(r"(?:sem|nenhum[ao]?|não há|não se (?:vê|observa)) (?:uma? )?(?:pessoa|pedestre)",desc)
     explicit = row["category"] == PED
-    if negative or (not person and not explicit):
-        return 0
+    if desc.startswith("ia /"):
+        return 5 if frontal(row) else 3
+    affirmative = re.sub(r"(?:sem|nenhum[ao]?|não há|não se (?:vê|observa)) (?:uma? )?"
+                         r"(?:pessoas?|pedestres?|alguém)\b", "", desc)
+    if not re.search(r"\b(pessoas?|pedestres?|alguém|indivíduos?|a pé)\b", affirmative):
+        if not explicit or affirmative != desc:
+            return 0
     side = re.search(r"estreit[ao]|(?:vão|passagem|acesso|porta|portão) lateral|para pedestres",desc)
-    closed = re.search(r"portão[^.]{0,65}fechado",desc)
-    motion = re.search(r"atravess|cruz[ao]|passando pela|passou pel|passagem a pé",desc)
-    vehicle = re.search(r"(portão (?:de veículos|veicular|grande)|vão (?:aberto|veicular|grande))",desc)
-    outward = re.search(r"para (?:a rua|a calçada|o exterior|fora da garagem)|saída a pé|saindo pelo|sai pelo",desc)
-    # Leaving the field of view is not the same as leaving the property.
-    if side or closed:
+    closed = re.search(r"portão (?:amplo |maior )?(?:de veículos |veicular |grande )?"
+                       r"(?!lateral)[^.]{0,32}fechado", desc)
+    motion = re.search(r"atravess|cruz[ao]|passando pela|passou pel|passagem a pé|transpõe",desc)
+    vehicle = re.search(r"(?:portão|vão) (?:de veículos|veicular|grande|largo|amplo)",desc)
+    open_gate = re.search(r"(?:portão|vão) (?:de veículos|veicular|grande|largo|amplo)[^.]{0,30}abert", desc)
+    outward = re.search(r"para (?:a rua|a calçada|o exterior|fora da garagem)|saída a pé|"
+                        r"saindo pel[oa]|sai pel[oa]|da garagem para fora|de dentro para fora",desc)
+    if not (vehicle and (open_gate or outward)) and (
+            side or closed or re.search(r"(?:pela|na) calçada|do lado de fora",desc)):
         return 1
-    score = 2 + bool(explicit) + 4*bool(motion) + 2*bool(vehicle) + 8*bool(outward)
+    score = 2 + 2*explicit + 4*bool(motion) + 3*bool(vehicle) + 9*bool(outward)
     if motion and re.search(r"outro lado|lado oposto",desc):
         score += 2
-    if str(row["dvr"])=="100" and str(row["channel"])=="3":
-        score += 2
-    return score
+    return score + 2*frontal(row) + 3*bool(open_gate)
 
 
-def recheck(rows, cameras, root, evidence=None):
-    """Sample evidence first. Also check plausible misses without a saved image."""
-    items = candidates(rows,cameras)
-    results = {}
-    ranked = sorted((r for r in items if priority(r)>0),
-                    key=lambda r:(priority(r),r["started_at"]),reverse=True)
-    attempted = evaluated = exits = entries = 0
-    selected = []
-    missing = 0
-    for row in ranked:
+def local_rank(path):
+    """Movement near the wide opening ranks a clip. It can never confirm a crossing."""
+    try:
+        with Image.open(path) as img:
+            img.draft("L", (512,288))
+            w,h = img.width//2,img.height//2
+            pieces = [img.crop((x,y,x+w,y+h)) for y in (0,h) for x in (0,w)]
+            wide = [vision.thumb(p, vision.VEHICLE_VIEW) for p in pieces]
+            side = [vision.thumb(p, (.24,.04,.49,.65)) for p in pieces]
+        def peak(views):
+            return max(vision.change(a,b) for a,b in zip(views,views[1:]))
+        main = peak(wide)
+        lateral = peak(side)
+        if lateral > max(.25, 1.7 * main):
+            return -5
+        if main < .06:
+            return -1
+        return 3 if main >= .14 else 1
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return 0
+
+
+def select(items):
+    """Rank existing evidence locally, diversify the six slots across episodes."""
+    ranked = []
+    for row in items:
+        score = priority(row)
+        if score <= 0 or (score == 1 and row["category"] != PED):
+            continue
         path = Path(row["evidence_path"]) if row["evidence_path"] else None
         if not path or not path.is_file():
-            if missing >= 2:
-                continue
-            missing += 1
             path = None
+        elif frontal(row):
+            score += local_rank(path)
+        if score > 1 or row["category"] == PED:
+            ranked.append((score,row,path))
+    ranked.sort(key=lambda r: (r[0],r[1]["started_at"]), reverse=True)
+    selected, times = [], []
+    missing = 0
+    for _,row,path in ranked:
+        if path is None and missing >= 2:
+            continue
+        start = datetime.fromisoformat(row["started_at"]).astimezone()
+        key = row["dvr"],row["channel"]
+        if any(other==key and abs((start-when).total_seconds()) < 15 for other,when in times):
+            continue
+        times.append((key,start))
         selected.append((row,path))
-        if len(selected)==6:
+        missing += int(path is None)
+        if len(selected) == 6:
             break
-    # At most two targeted DVR lookups and six analyses across all cameras.
+    return selected
+
+
+def recheck(rows, cameras, root, evidence=None, *, hold=""):
+    """At most two targeted DVR lookups and six analyses across all cameras."""
+    items = candidates(rows,cameras)
+    results = {}
+    attempted = evaluated = exits = entries = 0
+    selected = select(items)
     for row,path in selected:
         attempted += 1
         work = root/f"gate-{attempted}"
@@ -240,7 +309,7 @@ def recheck(rows, cameras, root, evidence=None):
                     stop = min(stop,datetime.fromisoformat(row["ended_at"]).astimezone())
                 frames = sequence.capture(cameras[str(row["dvr"])]["host"],int(row["channel"]),
                     start,stop,work,int(cam.get("rotate",0)),audit=True)
-                paths = [frames[n] for n in sorted(frames)]
+                paths = frames  # Keep the DVR offsets, including holes.
             else:
                 with Image.open(path) as sheet:
                     w,h = sheet.width//2,sheet.height//2
@@ -252,7 +321,12 @@ def recheck(rows, cameras, root, evidence=None):
                         tile.save(p)
                         paths.append(p)
             sheet_path = work/"contact.jpg"
-            ans = inspect(cam,paths,sheet_path,audit=True)
+            ans = inspect(cam,paths,sheet_path,audit=True,frontal=frontal(row),hold=hold)
+            if isinstance(ans, GateFailure):
+                if path is None:
+                    vision.preserve(frames,row["dvr"],row["channel"],start,"gate_recheck")
+                if ans.fatal:
+                    hold = ans.description.split(".")[0]
             source = "DVR" if path is None else "Mosaico"
             if isinstance(ans,Crossing):
                 evaluated += 1

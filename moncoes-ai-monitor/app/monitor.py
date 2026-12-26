@@ -14,6 +14,7 @@ import requests
 from requests.auth import HTTPDigestAuth
 
 import sequence
+import vision
 import crossings
 import door_watch
 from ai import analyze
@@ -195,6 +196,7 @@ def process_event(
     start: datetime,
     end: datetime | None = None,
     source: str = "realtime",
+    *, catalog=(),
 ):
     cam = camera(dvr, channel)
     if not cam or not cam.get("enabled", False):
@@ -219,7 +221,7 @@ def process_event(
         if chronological:
             previous = door_watch.recent(dvr,channel,start)
             reading = sequence.review(cam, host, dvr, channel, start, end, work,
-                                      watch=previous is not None, gap=source=="door_watch")
+                                      watch=previous is not None, gap=source=="door_watch", catalog=catalog)
             decision = reading.decision
             if reading.final:
                 door_watch.correlate(reading,previous,start)
@@ -254,6 +256,14 @@ def process_event(
             groups = [inspect_frames(frames[i:i+4],cam,dvr=dvr,channel=channel)
                       for i in range(0,len(frames),4)]
             decision = max(groups,key=lambda d:(d.should_analyze,d.max_confidence))
+            if gate and (str(dvr),channel) == ("100",3) and not decision.should_analyze:
+                # The cropped view must never modify the full gate reference.
+                details = crossings.gate_details(frames, work)
+                if details:
+                    local = inspect_frames(details, dict(cam, prefilter_gate_watch=False),
+                                           dvr=dvr, channel=channel)
+                    if "person" in local.labels and local.should_analyze:
+                        decision = local
         record_prefilter_result(
             dvr,
             channel,
@@ -282,7 +292,9 @@ def process_event(
         if chronological:
             triage = final = reading.final
         elif gate:
-            triage = final = crossings.inspect(cam, frames, sheet)
+            triage = final = crossings.inspect(cam, frames, sheet, frontal=(str(dvr),channel)==("100",3))
+            if isinstance(final, crossings.GateFailure):
+                vision.preserve(dict(enumerate(frames)),dvr,channel,start,"gate")
         else:
             make_contact_sheet(frames, sheet)
             triage = analyze(sheet, cam, dvr, channel, "triage")
@@ -331,7 +343,9 @@ def process_event(
             "needs_human_review": final.needs_human_review,
             "source": source,
             "notify_external": (crossings.admin_push(final,start,key)
-                                if final.category == crossings.PED else MODE == "production"),
+                                if final.category == crossings.PED else
+                                MODE == "production" and not isinstance(final, crossings.GateFailure)
+                                and (not chronological or reading.evaluated)),
         }
 
         # Empty/technical motion remains in the local audit database, but it
@@ -555,7 +569,7 @@ def search_motion(
     physical_channel: int,
     start: datetime,
     end: datetime,
-    *, all_files=False,
+    *, all_files=False, raw_files=None,
 ):
     create_text = api_get(host, {"action": "factory.create"})
     match = re.search(r"result=(\d+)", create_text)
@@ -633,6 +647,8 @@ def search_motion(
             pass
 
     events.sort()
+    if raw_files is not None:
+        raw_files.extend((a,b) for a,b in events if a < b)
     if all_files:
         return [(a,b) for a,b in events if a < b and a < end and b > start]
     merged: list[tuple[datetime, datetime]] = []
@@ -680,7 +696,8 @@ def poll_dvr(dvr: str):
                 continue
             channel = int(channel_text)
             try:
-                events = search_motion(host, channel, start, now)
+                catalog = []
+                events = search_motion(host, channel, start, now, raw_files=catalog)
                 found_total += len(events)
                 if sequence.enabled(cam):
                     events = [span for a, b in events for span in sequence.spans(a, b)]
@@ -690,7 +707,7 @@ def poll_dvr(dvr: str):
                         channel,
                         event_start,
                         event_end,
-                        "poll",
+                        "poll", catalog=catalog,
                     ):
                         all_ok = False
                 if sequence.enabled(cam):

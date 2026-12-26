@@ -92,20 +92,42 @@ automática. Horários são estimativas relativas ao início do playback. Confir
 visualmente a porta, os quadros e o relógio do DVR. A amostragem não comprova
 ausência de ação. O custo depende do número de quadros e do modelo configurado.
 
-Lacunas de reprodução não interrompem a janela inteira. O teste tenta primeiro
-os intervalos planejados. Em caso de falha, pode consultar o índice ou as duas
-metades separadamente. Em caso de leitura parcial, tenta até duas lacunas do
-intervalo. Não confirma uma saída juntando tentativas distintas. Falhas de credenciais,
-limite de API ou ausência do FFmpeg interrompem o teste e os intervalos seguintes
-são marcados como não consultados. O diagnóstico não inclui URLs de reprodução.
-Os detalhes do PDF indicam a hora estimada. O asterisco marca os quadros citados.
+A reanálise consulta o índice do DVR e tenta todas as janelas originais, inclusive
+as ausentes do índice. Uma recuperação pode começar até 20 segundos antes da
+janela e terminar até 2 segundos depois para coincidir com o arquivo gravado.
+O código descarta os quadros fora do intervalo solicitado antes da análise. Se a
+consulta ao índice falhar, tenta janelas menores. Um 404 em lacuna do catálogo
+evita duas repetições às cegas. São até duas recuperações por janela. O monitor
+aproveita a lista de arquivos da própria consulta de movimento. A trajetória de
+saída não pode ser formada juntando reproduções diferentes.
+
+Credenciais recusadas pelo DVR ou falta de FFmpeg suspendem novas leituras.
+Erros HTTP 401, 403 ou 429 da IA suspendem novas chamadas na reanálise, com
+captura local mantida. A coluna de quadros separa as amostras capturadas, as
+enviadas com retorno da API e as incluídas em uma classificação válida. Cada
+segundo entra no máximo uma vez por total. Um timeout sem resposta não permite
+confirmar o recebimento. O relógio é estimado. Nos detalhes, * marca uma citação
+e + um instante enviado com resposta. Uma classificação válida pode ser incerta.
 
 Testes locais no diretório do monitor: `python -m unittest discover -s tests -v`.
 
 ## Porta, portão de veículos e consumo
 
-A análise da sala usa dois painéis por trecho, com detalhes identificados por
-segundo e amostras gerais. Abertura ou passagem observada inicia uma janela de
+Na câmera 101/1, a seleção local mantém as extremidades, os dois lados de
+lacunas, os detalhes com movimento e amostras de trechos estáveis. O painel
+geral inclui até quatro instantes quando há detalhe da porta. Os IDs indicam os
+segundos originais. A IA só pode citar instantes presentes nos painéis. A saída
+com objeto exige dois ou mais instantes diferentes e a porta visível entre os
+IDs citados. Transporte com origem incerta permanece sinalizado para revisão.
+
+O processamento usa saída estruturada estrita. Valida a resposta depois de
+registrar o consumo, distingue recusa, truncamento, JSON inválido e erros HTTP
+e não reenvia uma resposta inválida a outro modelo. Em caso de falha, os quadros
+amostrados ficam localmente em data/evidence, sujeitos à retenção existente
+(EVIDENCE_RETENTION_DAYS, padrão de 30 dias). O relatório exibe o mosaico e os
+detalhes disponíveis. Não há exportação de vídeo.
+
+Abertura ou passagem observada inicia uma janela de
 três minutos naquela câmera. Uma tarefa separada verifica intervalos ainda não
 registrados depois que a consulta periódica de movimento avança. A correlação
 temporal sozinha não confirma origem, identidade, quantidade ou autorização.
@@ -114,14 +136,20 @@ a busca de arquivos inclui gravações regulares e tenta intervalos menores.
 Um erro 404 não comprova que o vídeo não existe.
 
 Nas câmeras com GARAGE_PEDESTRIAN, o monitor amostra até 12 imagens locais e
-seleciona até seis por análise em um painel. O vão estreito à esquerda na câmera
+seleciona até seis por análise em um painel. Na frontal 100/3, uma segunda
+verificação local de até quatro recortes busca pessoas pequenas quando a cena
+geral foi descartada e há variação no vão grande. Só uma detecção de pessoa nessa
+segunda verificação recupera o evento para análise. O vão estreito à esquerda na câmera
 frontal é de pedestres. Somente uma travessia a pé pelo vão veicular visivelmente
 aberto, com sentido e dois momentos diferentes, pode produzir um candidato a
 aviso administrativo. Imagens ambíguas exigem revisão. O código não identifica
 moradores. O relatório lista candidatos localizados por categoria e descrição em
 todo o período, inclusive os que não entraram nos destaques. O comando diário com
 --recheck reavalia no máximo seis candidatos, até dois pelo DVR quando não há
-evidência salva. A reanálise não publica ocorrências nem envia alertas retroativos.
+evidência salva. A seleção favorece saídas, compara movimento na lateral e no vão
+largo e evita amostras da mesma câmera separadas por menos de 15 s. Essa comparação
+apenas ordena a revisão. Se a câmera for reposicionada, confira as regiões
+normalizadas de 100/3 em vision.py e crossings.py. A reanálise não publica ocorrências nem envia alertas retroativos.
 O semanal habitual inclui a lista, sem refazer a análise de vídeo da semana.
 
 ### Ativação restrita à administração
@@ -139,6 +167,12 @@ até 15 minutos. O portal evita nova publicação para uma mesma chave. Um retor
 sem inscrições ativas gera aviso no log, sem reenviar o evento.
 
 ### Controle de consumo
+
+A sala usa MONCOES_SEQUENCE_REASONING (padrão low), separado das demais revisões.
+Os limites por resposta continuam em 1.800 tokens para a sala e 950 para o portão.
+Para comparar versões, confira as chamadas e os tokens de entrada e saída de cada
+etapa no mesmo intervalo. O subtotal de reanálise já faz parte do acumulado do dia.
+A área dos painéis e a contagem de quadros não medem diretamente o custo.
 
 O monitor processa eventos do DVR liberados pelo pré-filtro mesmo quando o
 consumo supera a referência diária ou ainda não há histórico. Portão e sala

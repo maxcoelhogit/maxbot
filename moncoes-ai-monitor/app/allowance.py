@@ -137,11 +137,20 @@ def run_start():
 
 def run_totals(since):
     with db() as con:
-        data = con.execute("""SELECT model, COUNT(*), SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens)
-                              FROM ai_usage WHERE id>? AND stage LIKE '%recheck%' GROUP BY model""",
+        data = con.execute("""SELECT model, COUNT(*), SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens),
+                                     stage, SUM(reasoning_tokens)
+                              FROM ai_usage WHERE id>? AND stage LIKE '%recheck%' GROUP BY model,stage""",
                            (since,)).fetchall()
-    return [f"Reanálises durante esta execução | {r[0]} | {r[1]} chamadas | {r[2]} entrada "
-            f"({r[3]} em cache) | {r[4]} saída" for r in data] or ["Sem uso registrado de IA nesta reanálise."]
+    labels = {"gate_recheck": "portão", "daily_recheck": "sala"}
+    lines = [f"Reanálise desta execução | {labels.get(r[5],r[5])} | {r[0]} | {r[1]} chamadas | "
+            f"{r[2]} entrada ({r[3]} em cache) | {r[4]} saída ({r[6]} de raciocínio) | "
+            f"{r[2]+r[4]} tokens, já incluídos no acumulado" for r in data] or [
+                "Sem uso registrado de IA nesta reanálise."]
+    if len(data)>1:
+        calls = sum(r[1] for r in data)
+        tokens = sum(r[2]+r[4] for r in data)
+        lines.append(f"Subtotal da reanálise | {calls} chamadas | {tokens} tokens")
+    return lines
 
 
 def snapshot():
