@@ -438,6 +438,21 @@ def _event_block(row, image_path: Path | None, styles):
     return KeepTogether(body)
 
 
+def gate_summary(reviews, evidence):
+    valid = [a for _,a,_,_ in evidence if isinstance(a,crossings.Crossing)]
+    flags = [a for a in valid if a.category == crossings.PED and a.status=="potential_occurrence"]
+    exits = sum(a.direction=="out" for a in flags)
+    entries = sum(a.direction=="in" for a in flags)
+    local = sum("Só grade local" in v for v in reviews.values())
+    reused = sum(a._reused for a in valid)
+    outcome = (f"Na amostra, {exits} possível(is) saída(s) e {entries} entrada(s) a pé pelo vão grande."
+               if valid else "Sem classificação válida de travessia na amostra.")
+    uncertain = sum(a.status == "uncertain" for a in valid)
+    if uncertain:
+        outcome += f" Leituras inconclusivas na amostra de IA: {uncertain}."
+    return outcome, len(valid), local, reused
+
+
 def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=(), *, rechecking=False):
     items = crossings.candidates(rows,cameras)
     story.extend([PageBreak(),Paragraph("Passagens a pé na garagem",styles["Section"]),
@@ -446,21 +461,18 @@ def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=(), 
                   "A lista inclui candidatos e pode mostrar o mesmo episódio em câmeras diferentes. "
                   "A revisão posterior não gera alertas.", styles["BodyReport"])])
     if reviews or rechecking:
-        valid = [ans for _, ans, _, _ in evidence if isinstance(ans,crossings.Crossing)]
-        passages = [a for a in valid if a.category == crossings.PED and a.status=="potential_occurrence"]
-        exits = sum(a.direction=="out" for a in passages)
-        entries = sum(a.direction=="in" for a in passages)
-        caption = (f"{len(reviews)} selecionado(s) para revisão. {len(valid)} classificações válidas. "
-                   f"{len(items)-len(valid)} sem nova classificação válida. "
-                   + (f"Na amostra, {exits} possível(is) saída(s) e {entries} entrada(s) a pé pelo vão grande."
-                      if valid else "Sem classificação válida para concluir qual passagem foi usada."))
+        outcome, valid, local, reused = gate_summary(reviews, evidence)
+        caption = (f"{local} registro(s) com grade contínua nas amostras da câmera frontal, "
+                   f"verificados só na VM. {valid} classificações válidas, incluindo {reused} reutilizada(s). "
+                   f"{len(items)-local-valid} sem conclusão nesta revisão. " + outcome
+                   + " A ausência de travessia na amostra não exclui passagens entre os quadros.")
         story.append(Paragraph(caption,styles["BodyReport"]))
     for row, ans, sheet, source in evidence:
         detail = ans.model_dump()
         detail.update(camera_name=f"Portão {row['dvr']}/{row['channel']}",
                       display_time=datetime.fromisoformat(row["started_at"]).strftime("%d/%m %H:%M:%S"),
                       final_status=ans.status,rule_reference=source+" | Imagens selecionadas para conferência.")
-        if not isinstance(ans,crossings.Crossing):
+        if not isinstance(ans,crossings.Crossing) or not ans.confidence:
             detail["confidence"] = None
         story.append(_event_block(detail,sheet,styles))
     if items:
@@ -487,7 +499,17 @@ def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=(), 
 def build(period: str, recheck=None) -> Path:
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"report_{period}_", dir=TMP_DIR) as tmp:
-        return _build(period, recheck, Path(tmp))
+        if not recheck:
+            return _build(period,recheck,Path(tmp))
+        # Serialize manual and scheduled rechecks only. Do not lock the monitor.
+        import fcntl
+        DATA_DIR.mkdir(parents=True,exist_ok=True)
+        with (DATA_DIR/"replay.lock").open("a") as guard:
+            try:
+                fcntl.flock(guard,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Já existe uma reanálise em andamento. Nenhuma nova consulta.") from None
+            return _build(period,recheck,Path(tmp))
 
 
 def _build(period, recheck, report_tmp):
@@ -639,7 +661,12 @@ def _build(period, recheck, report_tmp):
 
     if recheck:
         conclusion_bg = PALE_BLUE
-        conclusion = "Reanálise posterior: " + summary
+        outcome, valid, local, reused = gate_summary(reviews,gate_evidence)
+        run_usage = allowance.run_totals(usage_start)
+        conclusion = (f"<b>Sala</b> &nbsp; {escape(summary)}<br/>"
+                      f"<b>Portão</b> &nbsp; {escape(outcome)} "
+                      f"Análises de IA: {valid}. Só grade local: {local}.<br/>"
+                      f"<b>Consumo</b> &nbsp; {escape(run_usage[-1])}")
     elif counts["critical"]:
         conclusion_bg = PALE_RED
         conclusion = (
@@ -662,7 +689,8 @@ def _build(period, recheck, report_tmp):
     story.extend(
         [
             Table(
-                [[Paragraph(f"<b>Leitura do período:</b> {escape(conclusion)}", styles["BodyReport"])]],
+                [[Paragraph(conclusion if recheck else f"<b>Leitura do período</b> &nbsp; {escape(conclusion)}",
+                            styles["BodyReport"])]],
                 colWidths=[16.0 * cm],
                 style=TableStyle(
                     [
@@ -687,7 +715,7 @@ def _build(period, recheck, report_tmp):
 
     metrics = allowance.snapshot()
     if recheck:
-        metrics = allowance.run_totals(usage_start)+metrics
+        metrics = run_usage+metrics
         print("\n".join(metrics),flush=True)
     add_gate_index(story, styles, rows, cameras, reviews, metrics,gate_evidence, rechecking=bool(recheck))
     review_title = "Ocorrências para revisão" + (" no histórico original" if recheck else "")

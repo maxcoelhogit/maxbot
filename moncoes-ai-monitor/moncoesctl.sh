@@ -39,6 +39,7 @@ case "${1:-status}" in
     fi
     shift
     job=(-p User=moncoesai -p Group=moncoesai -p UMask=0077
+      -p Nice=10 -p CPUWeight=20 -p IOWeight=20
       -p EnvironmentFile=/etc/moncoes-ai/moncoes.env
       -p WorkingDirectory="$BASE/app" -p NoNewPrivileges=yes -p PrivateTmp=yes
       -p ProtectSystem=strict -p ProtectHome=yes -p ReadWritePaths="$BASE"
@@ -66,6 +67,7 @@ case "${1:-status}" in
       shift
       # Run with the monitor's credentials, never as root. Keep the normal timer untouched.
       exec systemd-run --quiet --wait --pipe --collect \
+        -p Nice=10 -p CPUWeight=20 -p IOWeight=20 \
         -p User=moncoesai -p Group=moncoesai -p UMask=0077 \
         -p EnvironmentFile=/etc/moncoes-ai/moncoes.env \
         -p WorkingDirectory="$BASE/app" -p NoNewPrivileges=yes -p PrivateTmp=yes \

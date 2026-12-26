@@ -117,3 +117,61 @@ def request(client, cls, *, model, stage, instructions, content, effort, limit):
         raise
     except Exception:
         raise AnalysisError("IA / estrutura de retorno inesperada", responded=True) from None
+
+
+def brief(cam):
+    # Rule references and disciplinary boilerplate are rendered locally.
+    # Keep customized operational instructions and independent safety risks.
+    return "\n".join(dict.fromkeys(RULES[c]["text"] for c in cam.get("rules", ())
+                                   if c in RULES and c != "DISCIPLINE"))
+
+
+def _cached(key, cls, answer=None):
+    """Short-lived audit cache. No photographs, prompts or secrets in SQLite."""
+    import time
+    from common import db
+    now = int(time.time())
+    try:
+        with db() as con:
+            con.execute("""CREATE TABLE IF NOT EXISTS replay_cache(
+                digest TEXT PRIMARY KEY, expires INTEGER, result TEXT)""")
+            con.execute("DELETE FROM replay_cache WHERE expires <= ?", (now,))
+            if answer is None:
+                row = con.execute("SELECT result FROM replay_cache WHERE digest=?", (key,)).fetchone()
+                if row:
+                    value = cls.model_validate_json(row[0], strict=True)
+                    value._reused = True
+                    return value
+            else:
+                con.execute("INSERT OR REPLACE INTO replay_cache VALUES(?,?,?)",
+                            (key,now+86400,answer.model_dump_json()))
+                con.execute("""DELETE FROM replay_cache WHERE digest IN (
+                    SELECT digest FROM replay_cache ORDER BY expires DESC LIMIT -1 OFFSET 512)""")
+    except Exception as exc:
+        log.warning("Reuso de análise indisponível (%s)", type(exc).__name__)
+    return None
+
+
+def analyze(factory, cls, *, model, stage, instructions, content, effort, limits,
+            timeout, audit, scope="", supplemental=False, validate=None):
+    """Validate and meter once. Only identical historical requests can be reused."""
+    import allowance
+    import hashlib
+    key = ""
+    if audit and scope and os.getenv("MONCOES_REPLAY_CACHE","1").lower() not in ("0","off","false"):
+        signature = ["review-1", scope, model, stage, instructions, content, effort,
+                     limits, response_format(cls)]
+        key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+        cached = _cached(key, cls)
+        if cached is not None:
+            if validate:
+                validate(cached)
+            return cached
+    with allowance.reserve(model, *limits, audit=audit, supplemental=supplemental, probe=stage=="door_probe"):
+        answer = request(factory(timeout=timeout,max_retries=0),cls,model=model,stage=stage,
+                         instructions=instructions,content=content,effort=effort,limit=limits[1])
+    if validate:
+        validate(answer)
+    if key:
+        _cached(key,cls,answer)
+    return answer

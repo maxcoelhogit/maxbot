@@ -20,7 +20,7 @@ import allowance
 import vision
 import visual_api
 from visual_api import AnalysisError
-from ai import Analysis, camera_context
+from ai import Analysis
 from common import data_url, make_contact_sheet, playback_url
 from prefilter import PrefilterDecision, inspect_frames
 
@@ -226,6 +226,7 @@ class SequenceAnalysis(Analysis):
     door: Literal["open_or_access", "closed", "unclear", "none"]
     object_kind: Literal["bench_or_stool", "table", "chair", "ladder", "other", "unknown", "none"]
     _model: str = PrivateAttr(default="")
+    _reused: bool = PrivateAttr(default=False)
     _sent: tuple[int, ...] = PrivateAttr(default=())
 
 
@@ -235,8 +236,10 @@ OBJECTS = {"bench_or_stool":"banco ou banqueta", "table":"mesa", "chair":"cadeir
 PROMPT = """IDs são segundos amostrados, pode haver lacunas. Compare porta e contexto.
 Em door_id cite abertura ou passagem visível pela porta da sala (open_or_access),
 senão -1. Em frame_ids cite até 4 IDs de evidência. Observe objetos nas mãos,
-mesmo de lado ou invertidos. Diferencie mesa, banqueta, cadeira e escada pela
-forma e apoios. Ignore assentos fixos. Use unknown se a forma for incerta.
+mesmo de lado ou invertidos. Compare a pega, rotação e apoios em vários IDs.
+Banqueta pode ter assento curto, pernas vazadas, fendas, sem encosto. Mesa tem
+tampo amplo e apoios, cadeira tem encosto, escada tem degraus. Compare com volumes
+sem pernas e bancos fixos. Zoom repete ID. Se faltam traços, use unknown.
 moves_with_person exige deslocamento conjunto. Parcialmente oculto com indício
 = ambiguous e uncertain. Sem origem visível use carrying, mesmo perto da porta.
 Só use exit_with_object e energy_room_object_removal critical com trajetória
@@ -270,31 +273,32 @@ def focus_views(cam, dvr, channel, frames, work):
     return out
 
 
-def panels(frames, focus, folder):
+def panels(frames, focus, folder, zoom=()):
     views = []
     ids = set()
     if focus:
-        detail = {k: focus[k] for k in vision.detail_ids(focus)}
+        detail = {k: focus[k] for k in sorted(set(vision.detail_ids(focus)).union(zoom))}
         ids.update(detail)
-        cols = 3 if len(detail) in (3, 5, 6, 9) else 4
         views.append(("Detalhe cronológico da porta",
-                      vision.grid(detail, folder/"details.jpg", cols, 240, 216)))
+                      vision.door_grid(detail, zoom, folder/"details.jpg")))
     wide = {n:frames[n] for n in vision.sample(frames, 4 if focus else 6)}
     ids.update(wide)
-    width, height = (384, 216) if focus else (480, 270)
+    width, height = (320, 180) if focus else (480, 270)
     views.append(("Contexto geral", vision.grid(wide, folder/"overview.jpg", 2, width, height)))
     return views, tuple(sorted(ids))
 
 
-def classify(cam, frames, audit=False, *, focus=None, supplemental=False):
-    content = [{"type": "input_text", "text": PROMPT + "\n" + camera_context(cam)}]
-    views, sent = panels(frames, focus, next(iter(frames.values())).parent)
+def classify(cam, frames, audit=False, *, focus=None, supplemental=False, zoom=(), scope="", prior="", probe=False):
+    content = [{"type": "input_text", "text": PROMPT + "\n" + visual_api.brief(cam) + prior}]
+    views, sent = panels(frames, focus, next(iter(frames.values())).parent, zoom)
     for name, sheet in views:
         content.extend([{"type":"input_text","text":name},
                         {"type":"input_image","image_url":data_url(sheet),"detail":"high"}])
     primary = os.getenv("MONCOES_AI_REVIEW_MODEL", "gpt-6-luna")
     fallback = os.getenv("MONCOES_AI_REVIEW_FALLBACK", "gpt-5.6-terra")
     stage = "daily_recheck" if audit else ("door_extra" if supplemental else "sequence")
+    if probe and not audit:
+        stage = "door_probe"
     models = [primary]
     if not (audit or supplemental) and fallback and fallback != primary:
         models.append(fallback)
@@ -302,18 +306,18 @@ def classify(cam, frames, audit=False, *, focus=None, supplemental=False):
         if not model:
             continue
         try:
-            with allowance.reserve(model, 4500+2300*len(views), allowance.ROOM[1],
-                                   audit=audit, supplemental=supplemental):
-                answer = visual_api.request(
-                    OpenAI(timeout=90.0, max_retries=0), SequenceAnalysis,
-                    model=model, stage=stage, instructions=SYSTEM_SEQUENCE, content=content,
-                    effort=os.getenv("MONCOES_SEQUENCE_REASONING", "low"),
-                    limit=allowance.ROOM[1])
+            def validate(value):
+                if (len(value.frame_ids) > 4 or not set(value.frame_ids).issubset(sent)
+                        or (value.door == "open_or_access" and value.door_id not in sent)):
+                    raise AnalysisError("IA / referência a quadro ausente ou inválido", responded=True)
+
+            answer = visual_api.analyze(
+                OpenAI, SequenceAnalysis, model=model, stage=stage, instructions=SYSTEM_SEQUENCE,
+                content=content, effort=os.getenv("MONCOES_SEQUENCE_REASONING", "low"),
+                limits=(4500+2300*len(views), allowance.ROOM[1]), timeout=90,
+                audit=audit, supplemental=supplemental, scope=scope, validate=validate)
             answer._model = model
             answer._sent = sent
-            if (len(answer.frame_ids) > 4 or not set(answer.frame_ids).issubset(sent)
-                    or (answer.door == "open_or_access" and answer.door_id not in sent)):
-                raise AnalysisError("IA / referência a quadro ausente ou inválido", responded=True)
             return answer
         except AnalysisError as exc:
             if exc.responded:
@@ -399,9 +403,28 @@ class Reading:
     failure: str = ""
     fatal: bool = False
     local_frames: dict[int, Path] | None = None
+    zoom: tuple[int, ...] = ()
+    reused: bool = False
+    follow_motion: bool = False
 
 
-def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=False, gap=False, hold="", anchor=None, catalog=()):
+def context(reading, end, start):
+    """Keep only decision codes, never carry forward a type, identity or origin."""
+    if (not reading or not reading.evaluated or not end
+            or not -1 <= (start-end).total_seconds() <= 0):
+        return ""
+    if reading.transport:
+        cue = "possível transporte"
+    elif reading.door:
+        cue = "acesso à porta"
+    elif reading.follow_motion:
+        cue = "movimento junto à porta"
+    else:
+        return ""
+    return f"\nTrecho vizinho com {cue}. Compare de novo. Só cite e conclua pelos IDs atuais."
+
+
+def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=False, gap=False, hold="", anchor=None, catalog=(), prior="", probe=False):
     """Same capture, gate and classifier for live polling and the daily replay."""
     options = {}
     if anchor is not None:
@@ -409,6 +432,8 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=Fals
     if catalog:
         options["catalog"] = catalog
     frames = capture(host, channel, start, end, work, int(cam.get("rotate", 0)), audit=audit, **options)
+    if min(frames) > 0:
+        prior = ""
     paths = [frames[n] for n in sorted(frames)]
     groups = [inspect_frames(paths[i:i+4], cam, dvr=dvr, channel=channel)
               for i in range(0, len(paths), 4)]
@@ -426,10 +451,19 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=Fals
         reason="sequence",
     )
     expected = math.ceil((end-start).total_seconds())
-    if len(paths) < expected and not decision.should_analyze:
+    if not probe and len(paths) < expected and not decision.should_analyze:
         decision = PrefilterDecision(True, reason="incomplete_sequence", fail_open=True)
     if watch and not decision.should_analyze and focus and vision.changes(focus):
         decision = PrefilterDecision(True, reason="door_followup")
+    zoom = ()
+    near = False
+    if (focus and str(dvr) == "101" and int(channel) == 1 and "sequence_focus" not in cam
+            and (decision.should_analyze or audit)):
+        zoom = vision.hand_detail(focus)
+        if zoom and "person" in decision.labels:
+            near = sum(s >= .70 for s,_ in vision.scores(focus,(.25,.05,.45,.45))) >= 2
+    if probe and decision.reason == "door_followup" and not zoom:
+        decision = PrefilterDecision(False, reason="probe_no_foreground_detail")
     sheet = work / "contact.jpg"
     result, ids, shown, model = None, [], [], ""
     transport, door, kind = "", False, ""
@@ -440,11 +474,11 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=Fals
                 raise AnalysisError("IA suspensa após " + hold)
             if not os.getenv("OPENAI_API_KEY", "").strip():
                 raise AnalysisError("IA indisponível", fatal=True)
-            # Only a synthetic gap triggered solely by a local pixel change is
-            # optional. A DVR event, semantic detection or detector failure is
-            # always a monitor request, even inside a three-minute door window.
-            extra = gap and not audit and decision.reason == "door_followup"
-            answer = classify(cam, frames, audit, focus=focus, supplemental=extra)
+            # New, speculative probes are optional. Original DVR events never
+            # depend on this budget, nor do semantic hits in verified windows.
+            extra = not audit and (probe or (gap and decision.reason == "door_followup"))
+            answer = classify(cam, frames, audit, focus=focus, supplemental=extra,
+                              zoom=zoom, scope=f"{dvr}/{channel}/{start.isoformat()}", prior=prior, probe=probe)
         except Exception as exc:
             known = isinstance(exc, (allowance.Limit, AnalysisError))
             reason = str(exc) if known else "IA / " + type(exc).__name__
@@ -479,4 +513,5 @@ def review(cam, host, dvr, channel, start, end, work, *, audit=False, watch=Fals
             result = result.model_copy(update={"description": f"{transport} ({kind}). " + result.description[:300]})
         shown = evidence(frames, ids, sheet)
     return Reading(decision, result, sorted(frames), shown, ids, sheet, model, focus,
-                   transport, door, kind, result is not None, answer.door_id if door else 0, sent)
+                   transport, door, kind, result is not None, answer.door_id if door else 0, sent,
+                   zoom=zoom, reused=bool(result and answer._reused), follow_motion=near)

@@ -21,6 +21,7 @@ class Limit(RuntimeError):
 ROOM = (9100, 1800)
 GATE = (6500, 950)
 AUDIT_DIVISOR = 10
+PROBE_DIVISOR = 50
 NAMES = ("entrada", "entrada sem cache", "saída")
 
 
@@ -63,18 +64,20 @@ def _state(con, model, today):
     return limits, tuple(used), (held[0],held[0],held[1])
 
 
-def _remaining(con, model, today, audit):
+def _remaining(con, model, today, audit, probe=False):
     limits, used, held = _state(con, model, today)
     room = tuple(c-u-h for c,u,h in zip(limits[:3], used, held))
-    if audit:
+    if audit or probe:
+        stage, prefix, divisor = (("%recheck%", "audit:%", AUDIT_DIVISOR) if audit else
+                                  ("door_probe", "probe:%", PROBE_DIVISOR))
         spent = con.execute("""SELECT COALESCE(SUM(input_tokens),0),
             COALESCE(SUM(MAX(0,input_tokens-cached_input_tokens)),0),
             COALESCE(SUM(output_tokens),0) FROM ai_usage WHERE model=?
-            AND substr(created_at,1,10)=? AND stage LIKE '%recheck%'""",
-            (model,today.isoformat())).fetchone()
+            AND substr(created_at,1,10)=? AND stage LIKE ?""",
+            (model,today.isoformat(),stage)).fetchone()
         r = con.execute("""SELECT COALESCE(SUM(incoming),0), COALESCE(SUM(outgoing),0)
-            FROM vision_reservations WHERE model=? AND key LIKE 'audit:%'""",(model,)).fetchone()
-        room = tuple(min(a,c//AUDIT_DIVISOR-u-h) for a,c,u,h in
+            FROM vision_reservations WHERE model=? AND key LIKE ?""",(model,prefix)).fetchone()
+        room = tuple(min(a,c//divisor-u-h) for a,c,u,h in
                      zip(room,limits[:3],spent,(r[0],r[0],r[1])))
     return room,limits
 
@@ -105,16 +108,16 @@ def preflight(segments=6,gates=6):
 
 
 @contextmanager
-def reserve(model, incoming, outgoing, *, audit=False, supplemental=False):
+def reserve(model, incoming, outgoing, *, audit=False, supplemental=False, probe=False):
     """Never put a budget query on the live path, even if history is missing."""
-    if not audit and not supplemental:
+    if not audit and not supplemental and not probe:
         yield
         return
-    key = ("audit:" if audit else "extra:") + uuid.uuid4().hex
+    key = ("audit:" if audit else "probe:" if probe else "extra:") + uuid.uuid4().hex
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         _setup(con)
-        room, limits = _remaining(con, model, now_local().date(), audit)
+        room, limits = _remaining(con, model, now_local().date(), audit, probe)
         blocked = _blocked(room,incoming,outgoing)
         if not blocked:
             con.execute("INSERT INTO vision_reservations VALUES(?,?,?,?,?)",
@@ -146,7 +149,7 @@ def run_totals(since):
             f"{r[2]} entrada ({r[3]} em cache) | {r[4]} saída ({r[6]} de raciocínio) | "
             f"{r[2]+r[4]} tokens, já incluídos no acumulado" for r in data] or [
                 "Sem uso registrado de IA nesta reanálise."]
-    if len(data)>1:
+    if data:
         calls = sum(r[1] for r in data)
         tokens = sum(r[2]+r[4] for r in data)
         lines.append(f"Subtotal da reanálise | {calls} chamadas | {tokens} tokens")
@@ -175,6 +178,7 @@ def snapshot():
                     lines.append(f"{model} | {role} sem margem para " + " e ".join(paths)
                                  + " | conferir imagens localmente")
         for row in con.execute("""SELECT model, CASE WHEN stage LIKE '%recheck%' THEN 'Reanálise'
+            WHEN stage = 'door_probe' THEN 'Movimento junto à porta'
             WHEN stage = 'door_extra' THEN 'Busca complementar'
             WHEN stage = 'gate' THEN 'Monitor do portão'
             WHEN stage = 'sequence' THEN 'Monitor da sala'

@@ -46,6 +46,26 @@ def fixture(host, channel, start, end, dest, rotate, *, audit=False, catalog=(),
     return out
 
 
+def gate_scene(folder, *, bars=False, side=False, inward=False):
+    """Synthetic 100/3. Person boxes are the prefilter's normalized detections."""
+    frames,people = {},[]
+    folder.mkdir(parents=True,exist_ok=True)
+    for n in range(12):
+        im = Image.new("RGB",(640,360),"lightgrey")
+        im.paste("grey",(0,95,640,120))
+        x = 235 if side else 410
+        y = 156+9*n if inward else 255-9*n
+        im.paste("navy",(x-18,y-104,x+18,y))
+        if bars:
+            for column in range(328,570,10):
+                im.paste("black",(column,64,column+4,188))
+        path = folder/f"{n}.jpg"
+        im.save(path)
+        frames[n] = path
+        people.append((path,(((x-18)/640,(y-104)/360,(x+18)/640,y/360),)))
+    return frames,sequence.PrefilterDecision(True,labels=("person",),people=tuple(people))
+
+
 class ReplayTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -71,12 +91,15 @@ class ReplayTest(unittest.TestCase):
         self.args = ["101/1", self.start.date().isoformat(), "06:00", "06:05"]
         self.root = Path(self.tmp.name)/self._testMethodName
         self.root.mkdir()
+        import door_watch
+        door_watch._cues.clear()
         self.lookup = patch.object(daily_review,"indexed_ranges",return_value=[])
         self.lookup.start()
         self.addCleanup(self.lookup.stop)
         with common.db() as conn:
             conn.execute("DELETE FROM events")
             conn.execute("DELETE FROM ai_usage")
+            conn.execute("DROP TABLE IF EXISTS replay_cache")
             import allowance
             allowance._setup(conn)
             conn.execute("DELETE FROM vision_limits")
@@ -317,7 +340,7 @@ class ReplayTest(unittest.TestCase):
             crossings.queue(con)
             con.execute("DELETE FROM gate_queue")
             con.execute("DROP TABLE IF EXISTS gate_notices")
-        images=fixture("",3,self.start,self.start+timedelta(seconds=12),self.root,0)
+        images,self.gate=gate_scene(self.root)
         client=Mock()
         response=client.responses.create.return_value
         response.service_tier=None
@@ -622,7 +645,7 @@ class ReplayTest(unittest.TestCase):
         when=common.now_local().replace(microsecond=0)
         common.set_state("gate_admin_from",str(when.timestamp()-10))
         self.addCleanup(common.set_state,"gate_admin_from","off")
-        frames=fixture("",3,self.start,self.start+timedelta(seconds=12),self.root,0)
+        frames,self.gate=gate_scene(self.root)
         with common.db() as con:
             crossings.queue(con)
             con.execute("DELETE FROM gate_queue")
@@ -989,3 +1012,191 @@ class ReplayTest(unittest.TestCase):
         lines=allowance.run_totals(0)
         self.assertEqual(len(lines),3)
         self.assertIn("2 chamadas | 240 tokens",lines[-1])
+
+    def test_frontal_claim_requires_lanes_direction_and_a_path(self):
+        import crossings
+        for i,(bars,side,inward,direction,expected) in enumerate([
+                (True,False,False,"out",False),
+                (False,True,True,"in",False),
+                (False,False,True,"out",False),
+                (False,False,True,"in",True),
+                (False,False,False,"out",True)]):
+            folder = self.root/str(i)
+            frames,decision = gate_scene(folder,bars=bars,side=side,inward=inward)
+            with patch.object(crossings,"classify",return_value=self.crossing(
+                    direction=direction,after=11)) as classify:
+                actual = crossings.inspect({},frames,folder/"sheet.jpg",frontal=True,
+                                           people=dict(decision.people))
+                self.assertEqual(actual.category==crossings.PED,expected)
+                self.assertTrue(actual.needs_human_review)
+                classify.assert_called_once()
+                if not expected:
+                    self.assertFalse(crossings.admin_push(actual,common.now_local(),"test"))
+        # No detection must never be promoted by text or direction alone.
+        with patch.object(crossings,"classify",return_value=self.crossing(after=11)):
+            result = crossings.inspect({},frames,folder/"sheet.jpg",frontal=True,people={})
+            self.assertEqual(result.category,"uncertain_context")
+
+    def test_frontal_replay_screen_is_local_and_live_keeps_independent_risks(self):
+        import crossings
+        frames,decision = gate_scene(self.root,bars=True)
+        with patch.object(crossings,"classify") as classify:
+            answer = crossings.inspect({},frames,self.root/"sheet.jpg",frontal=True,audit=True)
+            self.assertIsInstance(answer,crossings.LocalGate)
+            saved = dict(dvr="100",channel=3,description="Pessoa sai a pé pelo portão.",
+                         category=crossings.PED,event_key="a",evidence_path=str(self.root/"sheet.jpg"))
+            local = {}
+            self.assertEqual(crossings.select([saved],local),[])
+            self.assertIn("Grade contínua",local["a"])
+            classify.assert_not_called()
+            classify.return_value = self.crossing(category="forced_access_attempt",status="critical")
+            risk = crossings.inspect({},frames,self.root/"sheet.jpg",frontal=True,
+                                     people=dict(decision.people))
+            self.assertEqual(risk.category,"forced_access_attempt")
+            self.assertEqual(risk.status,"critical")
+            classify.assert_called_once()
+
+    def test_prefilter_reuses_original_ssd_boxes_without_extra_forward(self):
+        import numpy as np
+        import prefilter
+        frames,_ = gate_scene(self.root)
+        net = Mock()
+        net.forward.return_value = np.array([[[[0,1,.90,.55,.18,.70,.69],
+                                                [0,1,.10,.2,.1,.3,.2],
+                                                [0,3,.90,.1,.2,.4,.5]]]])
+        with patch.object(prefilter,"_load_net",return_value=net):
+            decision = prefilter.inspect_frames([frames[1]],{"prefilter_classes":["person"]})
+        self.assertEqual(net.forward.call_count,1)
+        self.assertEqual(len(dict(decision.people)[frames[1]]),1)
+        self.assertAlmostEqual(dict(decision.people)[frames[1]][0][3],.69,delta=.004)
+
+    def test_weak_door_cue_starts_bounded_follow_without_faking_access(self):
+        import door_watch
+        with common.db() as con:
+            door_watch.setup(con)
+            con.execute("DELETE FROM door_windows")
+        end = self.start+timedelta(seconds=10)
+        near = sequence.Reading(self.gate,answer(),list(range(10)),[],[],self.root/"test.jpg",
+                               follow_motion=True,sent=(2,7,9))
+        door_watch.remember("101",1,self.start,end,near)
+        door_watch.remember_context("101",1,self.start,end,near)
+        self.assertIsNone(door_watch.recent("101",1,end))
+        self.assertIn("movimento",door_watch.hint("101",1,end))
+        self.assertFalse(door_watch.hint("101",2,end))
+        self.assertFalse(door_watch.hint("101",1,end+timedelta(seconds=3)))
+        process = Mock()
+        door_watch.follow("101",1,self.end,process,lambda *_:[])
+        self.assertEqual(process.call_count,2)
+        self.assertEqual(process.call_args.args[3],end+timedelta(seconds=39))
+        self.assertEqual(process.call_args.args[4],"door_probe")
+        door_watch.follow("101",1,self.end,process,lambda *_:[])
+        self.assertEqual(process.call_count,2)
+
+    def test_probe_limit_never_prevents_live_call_or_consumes_replay_slice(self):
+        import allowance
+        model = "gpt-6-luna"
+        with allowance.reserve(model,15000,1000,probe=True):
+            with self.assertRaises(allowance.Limit):
+                with allowance.reserve(model,6000,1000,probe=True):
+                    self.fail()
+        common.record_ai_usage(stage="door_probe",model=model,service_tier=None,input_tokens=19500)
+        with self.assertRaises(allowance.Limit):
+            with allowance.reserve(model,1000,100,probe=True):
+                self.fail()
+        with allowance.reserve(model,*allowance.ROOM,audit=True):
+            pass
+        with allowance.reserve(model,*allowance.ROOM):
+            pass
+
+    def test_context_never_infers_removal_or_connects_a_gap(self):
+        start=self.start
+        def part(a,ids):
+            sec = list(range(5))
+            read = sequence.Reading(self.gate,answer(),sec,ids,ids,self.root/"contact.jpg",
+                    sent=tuple(sec),transport="Possível transporte",kind="banco ou banqueta")
+            return daily_review.Result(start+timedelta(seconds=a),start+timedelta(seconds=a+5),
+                                       None,reading=read)
+        parts=[part(0,[1,4]),part(4,[0,4]),part(10,[0,3])]
+        events=list(daily_review.episodes(parts))
+        self.assertEqual(len(events),2)
+        self.assertIn("06:00:01 a 06:00:08",events[0])
+        self.assertTrue(all(r.reading.final.category!=sequence.REMOVAL for r in parts))
+        self.assertIn("(1 s)",daily_review.diagnostics(parts))
+        parts[0].indexed=tuple(range(5))
+        self.assertIn("1 s não constam",daily_review.diagnostics(parts))
+
+    def test_partial_uses_prior_decoded_start_and_never_credits_preroll(self):
+        end=self.start+timedelta(seconds=10)
+        r=daily_review.Result(self.start,end,None,reading=Mock(seconds=[0,1,2,6,7,8,9]))
+        retry,=daily_review.indexed_retry(r,[])
+        self.assertEqual(retry.anchor,(self.start,self.start+timedelta(seconds=6)))
+        self.assertEqual(retry.start,self.start+timedelta(seconds=3))
+        self.assertEqual(retry.end,self.start+timedelta(seconds=6))
+
+    def test_exact_cache_reuses_valid_replay_only_and_invalidates_on_context(self):
+        end=self.start+timedelta(seconds=6)
+        frames=fixture("",1,self.start,end,self.root,0)
+        client=self._client(positive())
+        with patch.object(sequence,"OpenAI",return_value=client):
+            first=sequence.classify(self.cam,frames,audit=True,scope="same")
+            again=sequence.classify(self.cam,frames,audit=True,scope="same")
+            self.assertFalse(first._reused)
+            self.assertTrue(again._reused)
+            client.responses.create.assert_called_once()
+            sequence.classify(self.cam,frames,audit=False,scope="same")
+            sequence.classify(self.cam,frames,audit=True,scope="same",prior="novo")
+            Image.new("RGB",(160,90),"white").save(frames[0])
+            sequence.classify(self.cam,frames,audit=True,scope="same")
+            with common.db() as con:
+                con.execute("UPDATE replay_cache SET expires=0")
+            sequence.classify(self.cam,frames,audit=True,scope="same")
+            self.assertEqual(client.responses.create.call_count,5)
+            with common.db() as con:
+                self.assertEqual(con.execute("SELECT count(*) FROM ai_usage").fetchone()[0],5)
+                rows=con.execute("SELECT result FROM replay_cache").fetchall()
+                self.assertTrue(all("base64" not in row[0] for row in rows))
+
+    def test_quiet_door_has_no_zoom_and_extra_crops_never_inflate_time(self):
+        import vision
+        details={}
+        for n in range(9):
+            image=Image.new("RGB",(512,461),"grey")
+            path=self.root/f"detail-{n}.jpg"
+            image.save(path)
+            details[n]=path
+        self.assertFalse(vision.hand_detail(details))
+        for n in (2,3,4):
+            image=Image.new("RGB",(512,461),"grey")
+            image.paste("white",(120+20*n,83,240+20*n,171))
+            image.paste("black",(140+20*n,99,221+20*n,150))
+            image.save(details[n])
+        zoom=vision.hand_detail(details)
+        self.assertTrue(zoom)
+        self.assertLessEqual(len(zoom),3)
+        views,ids=sequence.panels(details,details,self.root,zoom)
+        self.assertEqual(len(views),2)
+        self.assertTrue(set(zoom).issubset(ids))
+        self.assertEqual(len(ids),len(set(ids)))
+        self.assertLessEqual(len(ids),len(details))
+
+    def test_two_people_on_opposite_sides_cannot_form_one_track(self):
+        import front_gate
+        frames,detected=gate_scene(self.root)
+        boxes = dict(detected.people)
+        static = {n:boxes[frames[0]] + boxes[frames[11]] for n in frames}
+        views = front_gate.profiles(frames)
+        for direction in ("in","out"):
+            self.assertFalse(front_gate.supports(views,static,0,11,direction))
+        self.assertFalse(front_gate.pairs(views,static))
+
+    def test_bracketed_index_hole_gets_one_alternative_seek(self):
+        end = self.start + timedelta(seconds=20)
+        read = Mock(seconds=[*range(10),*range(13,20)])
+        row = daily_review.Result(self.start,end,None,reading=read)
+        attempts=list(daily_review.indexed_retry(row,[(self.start,end)]))
+        self.assertEqual(len(attempts),2)
+        self.assertNotEqual(attempts[0].anchor,attempts[1].anchor)
+        self.assertEqual(attempts[1].anchor,(self.start+timedelta(seconds=9),
+                                             self.start+timedelta(seconds=14)))
+        self.assertEqual(attempts[1].start,self.start+timedelta(seconds=10))
+        self.assertEqual(attempts[1].end,self.start+timedelta(seconds=13))

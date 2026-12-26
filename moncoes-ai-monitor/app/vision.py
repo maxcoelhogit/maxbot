@@ -126,3 +126,75 @@ def preserve(frames, dvr, channel, start, source):
     except OSError as exc:
         logging.getLogger("moncoes-monitor").warning(
             "Falha ao preservar amostras locais (%s)", type(exc).__name__)
+
+
+def hand_detail(focus):
+    """101/1 only. Rank moving edges near hand height for a closer look.
+
+    Pool non-parallel segments on foreground pixels, including tilted furniture.
+    The scores only select crops. They never assign an object type or identity.
+    """
+    if len(focus) < 3:
+        return ()
+    try:
+        import cv2
+        samples = {}
+        for n, path in sorted(focus.items()):
+            with Image.open(path) as im:
+                gray = np.asarray(im.convert("L").resize((320,288)))
+                samples[n] = gray[35:142,69:267]
+        background = np.median(list(samples.values()),axis=0)
+        strength = {}
+        for n, region in samples.items():
+            diff = region - background
+            moving = np.abs(diff - np.median(diff)) > 17
+            if not .025 <= moving.mean() <= .64:
+                continue
+            edges = cv2.Canny(cv2.GaussianBlur(region, (3,3), 0), 18,50)
+            edges *= cv2.dilate(moving.astype("uint8"), np.ones((7,7),"uint8"))
+            lines = cv2.HoughLinesP(edges,1,np.pi/180,13,minLineLength=20,maxLineGap=4)
+            if lines is None:
+                continue
+            horizontal = vertical = 0.
+            for x,y,a,b in lines[:,0]:
+                length = float(np.hypot(x-a,y-b))
+                if abs(x-a) > abs(y-b):
+                    horizontal += length
+                else:
+                    vertical += length
+            if min(horizontal,vertical) >= 20:
+                strength[n] = min(horizontal,vertical)
+        keep = []
+        for n in sorted(strength,key=strength.get,reverse=True):
+            if all(abs(n-i) >= 2 for i in keep):
+                keep.append(n)
+            if len(keep) == 3:
+                break
+        return tuple(sorted(keep))
+    except Exception as exc:
+        logging.getLogger("moncoes-monitor").warning("Detalhe local indisponível (%s)",type(exc).__name__)
+        return ()
+
+
+def door_grid(detail, zoom, out):
+    """Fit up to three close-ups inside the same pixel budget as the door grid."""
+    cols = min(len(detail), 3 if len(detail) in (3,5,6,9,15) else 4)
+    rows = (len(detail)+cols-1)//cols
+    width, height = 216, 188
+    grid(detail, out, cols, width, height)
+    if not zoom:
+        return out
+    with Image.open(out) as base:
+        step = base.width//len(zoom)
+        canvas = Image.new("RGB", (base.width, base.height+164), "#101923")
+        canvas.paste(base)
+    draw = ImageDraw.Draw(canvas)
+    for i,k in enumerate(zoom):
+        with Image.open(detail[k]) as im:
+            box = tuple(round(t*s) for t,s in zip((.216,.121,.835,.493),im.size*2))
+            clip = ImageOps.contain(im.crop(box).convert("RGB"),(step,144))
+        x, y = i*step, rows*(height+18)
+        canvas.paste(clip,(x+(step-clip.width)//2,y+18))
+        draw.text((x+4,y+2),f"ID {k} / zoom",fill="white")
+    canvas.save(out, quality=92)
+    return out

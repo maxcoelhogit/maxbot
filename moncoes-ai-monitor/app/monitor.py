@@ -82,7 +82,7 @@ def event_exists_nearby(
         row = con.execute(
             """SELECT 1 FROM events
                WHERE dvr=? AND channel=? AND error IS NULL
-                 AND NOT (source='door_watch' AND COALESCE(ai_model,'')='local_only')
+                 AND COALESCE(source, '') != 'door_probe' AND NOT (source='door_watch' AND COALESCE(ai_model,'')='local_only')
                  AND started_at>=? AND started_at<=?
                LIMIT 1""",
             (dvr, channel, lower, upper),
@@ -203,7 +203,9 @@ def process_event(
         return True
 
     key = event_key(dvr, channel, start)
-    chronological = source in ("poll","door_watch") and sequence.enabled(cam)
+    if source == "door_probe":
+        key += ":probe"
+    chronological = source in ("poll","door_watch","door_probe") and sequence.enabled(cam)
     gate = crossings.enabled(cam)
     # Adjacent portions of the same motion are distinct even inside the debounce.
     if event_exists_nearby(dvr, channel, start, 0 if chronological else SECURITY_DEBOUNCE):
@@ -221,11 +223,14 @@ def process_event(
         if chronological:
             previous = door_watch.recent(dvr,channel,start)
             reading = sequence.review(cam, host, dvr, channel, start, end, work,
-                                      watch=previous is not None, gap=source=="door_watch", catalog=catalog)
+                                      watch=previous is not None or source=="door_probe",
+                                      gap=source in ("door_watch","door_probe"),catalog=catalog,
+                                      probe=source=="door_probe",prior=door_watch.hint(dvr,channel,start))
             decision = reading.decision
             if reading.final:
                 door_watch.correlate(reading,previous,start)
-                if source != "door_watch":
+                door_watch.remember_context(dvr,channel,start,end,reading)
+                if source == "poll":
                     door_watch.remember(dvr,channel,start,end,reading)
         else:
             if source == "realtime":
@@ -256,6 +261,7 @@ def process_event(
             groups = [inspect_frames(frames[i:i+4],cam,dvr=dvr,channel=channel)
                       for i in range(0,len(frames),4)]
             decision = max(groups,key=lambda d:(d.should_analyze,d.max_confidence))
+            people = {p:boxes for group in groups for p,boxes in group.people}
             if gate and (str(dvr),channel) == ("100",3) and not decision.should_analyze:
                 # The cropped view must never modify the full gate reference.
                 details = crossings.gate_details(frames, work)
@@ -264,6 +270,13 @@ def process_event(
                                            dvr=dvr, channel=channel)
                     if "person" in local.labels and local.should_analyze:
                         decision = local
+                        left,top,right,bottom = vision.VEHICLE_VIEW
+                        for crop,boxes in local.people:
+                            original = frames[int(crop.stem.split("-")[1])]
+                            people[original] = tuple(
+                                (left+x*(right-left), top+y*(bottom-top),
+                                 left+w*(right-left), top+h*(bottom-top))
+                                for x,y,w,h in boxes)
         record_prefilter_result(
             dvr,
             channel,
@@ -292,7 +305,8 @@ def process_event(
         if chronological:
             triage = final = reading.final
         elif gate:
-            triage = final = crossings.inspect(cam, frames, sheet, frontal=(str(dvr),channel)==("100",3))
+            triage = final = crossings.inspect(cam, frames, sheet,
+                frontal=(str(dvr),channel)==("100",3), people=people)
             if isinstance(final, crossings.GateFailure):
                 vision.preserve(dict(enumerate(frames)),dvr,channel,start,"gate")
         else:
@@ -345,6 +359,8 @@ def process_event(
             "notify_external": (crossings.admin_push(final,start,key)
                                 if final.category == crossings.PED else
                                 MODE == "production" and not isinstance(final, crossings.GateFailure)
+                                and not (isinstance(final,crossings.Crossing) and final.foot_crossing
+                                         and final.category == "uncertain_context")
                                 and (not chronological or reading.evaluated)),
         }
 
@@ -388,7 +404,7 @@ def process_event(
         return True
 
     except Exception as exc:
-        if source == "door_watch" and isinstance(exc, sequence.PlaybackError):
+        if source in ("door_watch","door_probe") and isinstance(exc, sequence.PlaybackError):
             log.info("Acompanhamento %s sem imagem (%s)",key,exc)
             return False
         clean_error = safe_exception_text(exc)

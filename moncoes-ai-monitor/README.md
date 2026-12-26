@@ -97,7 +97,11 @@ as ausentes do índice. Uma recuperação pode começar até 20 segundos antes d
 janela e terminar até 2 segundos depois para coincidir com o arquivo gravado.
 O código descarta os quadros fora do intervalo solicitado antes da análise. Se a
 consulta ao índice falhar, tenta janelas menores. Um 404 em lacuna do catálogo
-evita duas repetições às cegas. São até duas recuperações por janela. O monitor
+evita duas repetições às cegas. São até duas recuperações por janela e doze por execução.
+O sistema prioriza lacunas com arquivo indicado ou leitura parcial. Quando há
+imagem dos dois lados, pode tentar uma segunda leitura com início e fim
+deslocados em um segundo. A faixa colorida no PDF separa o tempo sem amostra
+do tempo com arquivo indicado e falha de leitura. O índice pode ser incompleto. O monitor
 aproveita a lista de arquivos da própria consulta de movimento. A trajetória de
 saída não pode ser formada juntando reproduções diferentes.
 
@@ -119,6 +123,14 @@ geral inclui até quatro instantes quando há detalhe da porta. Os IDs indicam o
 segundos originais. A IA só pode citar instantes presentes nos painéis. A saída
 com objeto exige dois ou mais instantes diferentes e a porta visível entre os
 IDs citados. Transporte com origem incerta permanece sinalizado para revisão.
+
+No enquadramento padrão de 101/1, o processamento local compara contornos em
+movimento na altura das mãos. Até três recortes ampliados compartilham os IDs
+das imagens da porta. A quantidade de recortes não indica a quantidade de
+objetos. Os painéis gerais permanecem disponíveis. O relatório agrupa citações
+próximas para conferência e separa trechos com lacuna de imagem. Apenas um sinal
+curto de movimento, acesso ou transporte pode contextualizar uma janela adjacente.
+O tipo do objeto e sua origem precisam de evidência no trecho atual.
 
 O processamento usa saída estruturada estrita. Valida a resposta depois de
 registrar o consumo, distingue recusa, truncamento, JSON inválido e erros HTTP
@@ -145,11 +157,19 @@ aberto, com sentido e dois momentos diferentes, pode produzir um candidato a
 aviso administrativo. Imagens ambíguas exigem revisão. O código não identifica
 moradores. O relatório lista candidatos localizados por categoria e descrição em
 todo o período, inclusive os que não entraram nos destaques. O comando diário com
---recheck reavalia no máximo seis candidatos, até dois pelo DVR quando não há
+--recheck verifica localmente a grade nos mosaicos frontais disponíveis e
+seleciona até seis candidatos adicionais, até dois pelo DVR quando falta
 evidência salva. A seleção favorece saídas, compara movimento na lateral e no vão
 largo e evita amostras da mesma câmera separadas por menos de 15 s. Essa comparação
-apenas ordena a revisão. Se a câmera for reposicionada, confira as regiões
-normalizadas de 100/3 em vision.py e crossings.py. A reanálise não publica ocorrências nem envia alertas retroativos.
+ordena a revisão. Em 100/3, três faixas acima do piso medem a continuidade das
+barras. Na reanálise específica do portão, grade contínua em todas as amostras
+dispensa a chamada de IA. O monitor mantém a avaliação de outros riscos.
+Para sinalizar a travessia na frontal, o sentido da IA precisa de apoio das
+detecções locais dos pés dos dois lados do limiar e de evidência de vão livre.
+Oclusão, baixa luz, ausência do detector local ou imagem insuficiente podem
+deixar a passagem inconclusiva. A geometria é exclusiva de 100/3 em 16:9.
+Se houver reposicionamento, confira vision.py, crossings.py e front_gate.py.
+As demais câmeras mantêm a regra de limiar visível e sentido da IA. A reanálise não publica ocorrências nem envia alertas retroativos.
 O semanal habitual inclui a lista, sem refazer a análise de vídeo da semana.
 
 ### Ativação restrita à administração
@@ -181,10 +201,13 @@ elimina eventuais falhas de gravação, conexão, autenticação ou cota do prov
 
 Na primeira utilização com histórico, a VM fixa por modelo a média dos dias
 com uso operacional nos sete dias anteriores, excluindo reanálises. A reserva
-de tokens restringe somente a revisão histórica e a busca adicional em lacunas
-após a abertura da porta quando o único sinal é uma variação de imagem.
-Detecções do pré-filtro e falhas do detector nessa janela mantêm a prioridade
-operacional. Um trecho extra salvo apenas para inspeção local não impede o
+de tokens restringe a revisão histórica e as buscas opcionais. Quando há
+abertura observada, detecções do pré-filtro e falhas do detector mantêm a
+prioridade operacional. Na ausência de abertura confirmada, a combinação de
+pessoa, movimento junto à porta e detalhe de contorno permite acompanhar até
+39 segundos seguintes em segundo plano. Essa busca é limitada a 2% por modelo
+e categoria de tokens dentro da referência diária, sem renovação automática.
+O movimento não é registrado como abertura. Um trecho extra salvo apenas para inspeção local não impede o
 processamento posterior de um evento do DVR no mesmo horário.
 
 O PDF e `sudo moncoesctl ai-usage` separam o uso do portão, sala, consultas
@@ -223,3 +246,13 @@ candidatos usa descrições e categorias, sem contar infrações. A seleção pr
 possíveis saídas, a passagem pelo vão e a câmera frontal. Anexa os mosaicos
 disponíveis inclusive quando a chamada é bloqueada. Uma vista da sala de
 energia, isoladamente, não gera alarme crítico por duração de abertura do portão.
+
+As reanálises manuais e programadas têm prioridade reduzida de CPU e disco
+e uma trava comum entre si. A trava não é usada pelo monitor. Uma revisão
+histórica idêntica pode reutilizar por 24 horas a resposta validada, com
+chave por evento, modelo, esquema, imagens, contexto e instruções. A tabela
+replay_cache do banco local mantém até 512 respostas, sem imagens ou prompts.
+O PDF distingue respostas reutilizadas e novas chamadas. A política local e
+a verificação da grade são reaplicadas. O monitor nunca consulta esse cache.
+Para forçar chamadas novas nas reanálises, a variável MONCOES_REPLAY_CACHE=0
+desativa o reuso na VM. Os limites de reanálise continuam valendo.

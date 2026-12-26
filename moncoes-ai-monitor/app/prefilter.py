@@ -49,6 +49,8 @@ class PrefilterDecision:
     max_confidence: float = 0.0
     reason: str = ""
     fail_open: bool = False
+    # Ephemeral, normalized person boxes, used only within a gate clip.
+    people: tuple = ()
 
 
 def enabled() -> bool:
@@ -327,6 +329,7 @@ def inspect_frames(
         threshold = _threshold(cam)
         allowed_labels = _allowed_labels(cam)
         labels: dict[str, float] = {}
+        people = []
         images = []
         dynamic_boxes: list[list[tuple[int, int, int, int]]] = []
 
@@ -337,6 +340,7 @@ def inspect_frames(
             images.append(image)
             frame_boxes: list[tuple[int, int, int, int]] = []
             dynamic_boxes.append(frame_boxes)
+            boxes = []
             if image is None:
                 continue
 
@@ -386,6 +390,10 @@ def inspect_frames(
                     continue
 
                 labels[label] = max(labels.get(label, 0.0), confidence)
+                if label == "person":
+                    boxes.append((x1/width, y1/height, x2/width, y2/height))
+            if boxes:
+                people.append((path, tuple(boxes)))
 
         if labels:
             ordered = tuple(
@@ -401,6 +409,7 @@ def inspect_frames(
                 labels=ordered,
                 max_confidence=max(labels.values()),
                 reason="semantic_trigger_detected",
+                people=tuple(people),
             )
 
         if _gate_watch(cam):
