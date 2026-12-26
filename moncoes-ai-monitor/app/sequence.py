@@ -212,7 +212,9 @@ visível), exit_with_object (saída de dentro da sala visível) ou unclear.
 Para energy_room_object_removal exija pelo menos dois instantes distintos com a
 trajetória de dentro para fora através da porta identificável. Há lacunas possíveis.
 Jamais infira origem pela proximidade, autorização, intenção ou furto.
-Registre outros riscos visíveis. Descrição factual em até 220 caracteres."""
+Registre outros riscos visíveis. Nesta vista da sala, uma abertura ou carro
+ao fundo não permite avaliar o tempo de fechamento do portão de veículos.
+Descrição factual em até 220 caracteres."""
 
 
 def focus_views(cam, dvr, channel, frames, work):
@@ -256,11 +258,11 @@ def classify(cam, frames, audit=False, *, focus=None):
     failure = AnalysisError("IA / modelo de revisão ausente")
     primary = os.getenv("MONCOES_AI_REVIEW_MODEL", "gpt-6-luna")
     fallback = os.getenv("MONCOES_AI_REVIEW_FALLBACK", "gpt-5.6-terra")
-    for model in dict.fromkeys((primary, fallback)):
+    for model in dict.fromkeys((primary,) if audit else (primary, fallback)):
         if not model:
             continue
         try:
-            with allowance.reserve(model, 4500+2300*len(views), 1800):
+            with allowance.reserve(model, 4500+2300*len(views), allowance.ROOM[1], audit=audit):
                 response = client.responses.parse(
                     model=model, store=False, text_format=SequenceAnalysis,
                     input=[{"role": "system", "content": SYSTEM_SEQUENCE},
@@ -268,7 +270,8 @@ def classify(cam, frames, audit=False, *, focus=None):
                     reasoning={"effort": os.getenv("MONCOES_AI_REVIEW_REASONING", "high")
                                if model == primary else "medium"},
                     service_tier=os.getenv("MONCOES_AI_SERVICE_TIER", "default"),
-                    max_output_tokens=1800,
+                    prompt_cache_key=os.getenv("MONCOES_AI_CACHE_KEY","moncoes-ai-monitor"),
+                    max_output_tokens=allowance.ROOM[1],
                 )
                 _record_response_usage(response, "daily_recheck" if audit else "sequence", model)
             if response.output_parsed is not None:
@@ -303,6 +306,8 @@ def check(answer, frames, decision, expected):
     ids = sorted(set(answer.frame_ids))
     if len(ids) > 4 or not set(ids).issubset(frames):
         return uncertain("Referências visuais inválidas. Conferir a gravação."), []
+    if answer.category == "garage_gate_open":
+        return uncertain("A vista da sala não permite medir o fechamento do portão. Conferir a câmera frontal."), ids
     if answer.category == REMOVAL:
         supported = (answer.movement == "exit_with_object"
                      and answer.object_motion == "moves_with_person"

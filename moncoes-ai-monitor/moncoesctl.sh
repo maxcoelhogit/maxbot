@@ -26,6 +26,37 @@ case "${1:-status}" in
     systemctl start moncoes-ai-health.service || true
     cat "$BASE/data/health.json"
     ;;
+  recheck-once)
+    if [[ $# -ne 5 || ! "$2" =~ ^[0-9]+/[0-9]+$ || ! "$3" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ||
+          ! "$4" =~ ^[0-9]{2}:[0-9]{2}$ || ! "$5" =~ ^[0-9]{2}:[0-9]{2}$ ]]; then
+      echo "Uso: sudo moncoesctl recheck-once DVR/CANAL AAAA-MM-DD HH:MM HH:MM" >&2
+      exit 2
+    fi
+    unit="moncoes-recheck-${2//\//-}-${3//-/}-${4//:/}-${5//:/}"
+    if systemctl is-active --quiet "$unit.timer" || systemctl is-active --quiet "$unit.service"; then
+      echo "Reanálise já agendada ou em execução. Consulte $unit.timer e $unit.service."
+      exit 0
+    fi
+    shift
+    job=(-p User=moncoesai -p Group=moncoesai -p UMask=0077
+      -p EnvironmentFile=/etc/moncoes-ai/moncoes.env
+      -p WorkingDirectory="$BASE/app" -p NoNewPrivileges=yes -p PrivateTmp=yes
+      -p ProtectSystem=strict -p ProtectHome=yes -p ReadWritePaths="$BASE"
+      "$BASE/venv/bin/python" -u "$BASE/app/report.py" --period daily --once --recheck "$@")
+    day=$(date +%F)
+    if systemd-run --quiet --wait --pipe --collect "${job[@]}"; then
+      exit 0
+    else
+      rc=$?
+      if [[ $rc -ne 75 ]]; then exit "$rc"; fi
+    fi
+    # Only the budget preflight returns 75. Never retry a started report automatically.
+    at="$(date -d "$day +1 day" +%F) 00:05:00"
+    systemd-run --quiet --collect --unit="$unit" --on-calendar="$at" \
+      --timer-property=AccuracySec=1s "${job[@]}"
+    echo "Uma tentativa agendada para $at (hora da VM), sujeita à margem de tokens."
+    echo "Acompanhe com sudo journalctl -u $unit.service -n 80 --no-pager"
+    ;;
   report-daily)
     if (( $# > 1 )); then
       if [[ "$2" != "--recheck" || $# -ne 6 ]]; then
@@ -104,7 +135,7 @@ case "${1:-status}" in
     echo "Modo produção ativado."
     ;;
   *)
-    echo "Uso: moncoesctl {status|logs [N]|follow|network|health|report-daily|report-weekly|prefilter|ai-usage|gate-alerts [on|off|status]|observe|production}"
+    echo "Uso: moncoesctl {status|logs [N]|follow|network|health|report-daily|recheck-once|report-weekly|prefilter|ai-usage|gate-alerts [on|off|status]|observe|production}"
     exit 2
     ;;
 esac

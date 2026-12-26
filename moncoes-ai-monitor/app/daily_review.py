@@ -183,7 +183,9 @@ def run(request, rows, cameras, root):
             opened = r.start + timedelta(seconds=r.reading.door_id)
     hits = [r for r in results if r.reading and r.reading.final.category == sequence.REMOVAL]
     total = int((end-start).total_seconds())
-    if any(r.route == "Evento original" for r in hits):
+    if not covered and captured:
+        note = "Inconclusivo. A IA não avaliou as imagens disponíveis. A detecção não foi testada."
+    elif any(r.route == "Evento original" for r in hits):
         note = "A nova análise sinalizou possível saída com objeto em evento registrado. Confira a porta e a trajetória."
     elif hits:
         note = "Indício somente na busca complementar. O fluxo automático ainda poderia perder a ação."
@@ -193,7 +195,8 @@ def run(request, rows, cameras, root):
         note = "Inconclusivo. Há falhas, lacunas ou ambiguidade. Nenhuma saída com objeto foi confirmada pela análise."
     else:
         note = "A nova análise não sinalizou saída com objeto nas imagens examinadas. Isso não exclui a ocorrência."
-    summary = f"{len(covered)}/{total} segundos com imagem analisada. {note}"
+    summary = (f"{len(covered)}/{total} segundos com imagem analisada pela IA. "
+               f"{len(captured)}/{total} segundos com imagem recuperada do DVR. {note}")
     if linked:
         summary += " Acesso e transporte próximos no tempo em " + ", ".join(linked[:3]) + "."
     if len(captured)>len(covered):

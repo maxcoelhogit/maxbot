@@ -29,14 +29,17 @@ from reportlab.platypus import (
 
 from common import (
     CONFIG_DIR,
+    DATA_DIR,
     REPORT_DIR,
     TMP_DIR,
     capture_playback_frames,
     db,
+    get_state,
     load_json,
     make_contact_sheet,
     now_local,
     safe_remove,
+    set_state,
 )
 
 NAVY = colors.HexColor("#193A56")
@@ -435,13 +438,30 @@ def _event_block(row, image_path: Path | None, styles):
     return KeepTogether(body)
 
 
-def add_gate_index(story, styles, rows, cameras, reviews, metrics):
+def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=()):
     items = crossings.candidates(rows,cameras)
     story.extend([PageBreak(),Paragraph("Passagens a pé na garagem",styles["Section"]),
         Paragraph(f"{len(items)} registro(s) para conferência em todo o período. "
                   "A passagem estreita é de pedestres. Verifique o sentido e a travessia pelo vão grande. "
                   "A lista inclui candidatos e pode mostrar o mesmo episódio em câmeras diferentes. "
                   "A revisão posterior não gera alertas.", styles["BodyReport"])])
+    if reviews:
+        valid = [ans for _, ans, _, _ in evidence if isinstance(ans,crossings.Crossing)]
+        passages = [a for a in valid if a.category == crossings.PED and a.status=="potential_occurrence"]
+        exits = sum(a.direction=="out" for a in passages)
+        entries = sum(a.direction=="in" for a in passages)
+        caption = (f"{len(reviews)} tentativas de revisão. {len(valid)} classificações estruturadas válidas. "
+                   + (f"Possíveis travessias do vão grande a pé em {exits} saída(s) e {entries} entrada(s)."
+                      if valid else "Sem classificação válida para concluir qual passagem foi usada."))
+        story.append(Paragraph(caption,styles["BodyReport"]))
+    for row, ans, sheet, source in evidence:
+        detail = ans.model_dump()
+        detail.update(camera_name=f"Portão {row['dvr']}/{row['channel']}",
+                      display_time=datetime.fromisoformat(row["started_at"]).strftime("%d/%m %H:%M:%S"),
+                      final_status=ans.status,rule_reference=source+" | Imagens selecionadas para conferência.")
+        if not isinstance(ans,crossings.Crossing):
+            detail["confidence"] = None
+        story.append(_event_block(detail,sheet,styles))
     if items:
         cells = [["Horário","Câmera","Registro original","Revisão posterior"]]
         for r in reversed(items):
@@ -455,7 +475,8 @@ def add_gate_index(story, styles, rows, cameras, reviews, metrics):
                               ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,PALE_BLUE])])))
     story.extend([Spacer(1,10),Paragraph("Consumo de IA no dia da emissão",styles["Section"]),
             Paragraph("Tokens por modelo. A reserva é preventiva. Entrada sem cache já faz parte "
-                      "da entrada total. Os limites se aplicam às novas análises da porta e dos portões.",
+                      "da entrada total. As reanálises podem usar até 10% da referência diária por modelo, "
+                      "dentro dos limites de entrada, entrada sem cache e saída.",
                       styles["BodyReport"])])
     for msg in metrics:
         story.append(Paragraph(escape(msg),styles["Small"]))
@@ -516,11 +537,11 @@ def _build(period, recheck, report_tmp):
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     suffix = ""
-    reviews = {}
+    reviews, gate_evidence = {}, []
     if recheck:
         usage_start = allowance.run_start()
         summary, comparisons = daily_review.run(request, rows, cameras, report_tmp)
-        reviews = crossings.recheck(rows,cameras,report_tmp)
+        reviews = crossings.recheck(rows,cameras,report_tmp,gate_evidence)
         suffix = f"_reanalise_{request[2]:%Y%m%d_%H%M}_{report_tmp.name[-8:]}"
     output = REPORT_DIR / f"relatorio_{period}_{now_local():%Y%m%d_%H%M%S}{suffix}.pdf"
 
@@ -665,7 +686,7 @@ def _build(period, recheck, report_tmp):
     if recheck:
         metrics = allowance.run_totals(usage_start)+metrics
         print("\n".join(metrics),flush=True)
-    add_gate_index(story, styles, rows, cameras, reviews, metrics)
+    add_gate_index(story, styles, rows, cameras, reviews, metrics,gate_evidence)
     review_title = "Ocorrências para revisão" + (" no histórico original" if recheck else "")
     if highlights:
         story.extend([PageBreak(), Paragraph(review_title, styles["Section"])])
@@ -805,6 +826,38 @@ def _build(period, recheck, report_tmp):
     return output
 
 
+def recheck_once(recheck):
+    """Return EX_TEMPFAIL only before touching the DVR or sending a request."""
+    import daily_review
+    import fcntl
+    cameras = load_json(CONFIG_DIR / "cameras.json")
+    dvr, channel, start, end = daily_review.parse_request(recheck,cameras,now_local())
+    key = f"daily-once-v1:{int(dvr)}/{channel}:{start.isoformat()}:{end.isoformat()}"
+    DATA_DIR.mkdir(parents=True,exist_ok=True)
+    with (DATA_DIR/"daily-once.lock").open("a") as guard:
+        try:
+            fcntl.flock(guard,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Há uma reanálise única em andamento. Nenhuma nova execução iniciada.",flush=True)
+            return 1
+        prior = get_state(key,"")
+        if prior and Path(prior).is_file():
+            print("Já processado. PDF preservado sem nova consulta ou envio.",prior,flush=True)
+            return 0
+        # This is a conservative readiness check for a typical six-read batch.
+        # Neither this check nor the budget reset forces a model call.
+        segments = min(6,len(list(daily_review.plan((dvr,channel,start,end),[]))))
+        reasons = allowance.preflight(segments=segments)
+        if reasons:
+            print("\n".join(reasons+allowance.snapshot()),flush=True)
+            print("Sem consulta ao DVR ou à IA. O limite diário foi mantido.",flush=True)
+            return 75
+        output = build("daily",recheck)
+        set_state(key,str(output))
+        print(output,flush=True)
+        return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -813,5 +866,10 @@ if __name__ == "__main__":
         default="daily",
     )
     parser.add_argument("--recheck", nargs=4, metavar=("DVR/CANAL","DATA","INÍCIO","FIM"))
+    parser.add_argument("--once",action="store_true")
     args = parser.parse_args()
+    if args.once:
+        if args.period != "daily" or not args.recheck:
+            parser.error("--once requer --recheck no diário")
+        raise SystemExit(recheck_once(args.recheck))
     print(build(args.period, args.recheck))

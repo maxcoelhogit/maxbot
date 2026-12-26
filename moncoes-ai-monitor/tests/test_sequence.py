@@ -486,3 +486,97 @@ class ReplayTest(unittest.TestCase):
             results=crossings.recheck(rows,monitor.CAMERAS,self.root)
         self.assertIn("DVR",results["gate"])
         push.assert_not_called()
+
+    def test_preflight_real_usage_rollover_and_duplicate(self):
+        import allowance
+        model = "gpt-6-luna"
+        with patch.dict(os.environ, MONCOES_AI_TRIAGE_MODEL=model, MONCOES_AI_REVIEW_MODEL=model):
+            with common.db() as con:
+                con.execute("""UPDATE vision_limits SET allowance_in=2405465,
+                    allowance_full=1129842,allowance_out=300526 WHERE model=?""",(model,))
+            common.record_ai_usage(stage="triage",model=model,service_tier=None,
+                input_tokens=4544307,cached_input_tokens=994214,output_tokens=253777)
+            common.record_ai_usage(stage="daily_recheck",model=model,service_tier=None,
+                input_tokens=142663,cached_input_tokens=7306,output_tokens=7920)
+            output=self.root/"report.pdf"
+            with patch.object(report,"build",return_value=output) as build:
+                self.assertIn("entrada sem cache",allowance.preflight()[0])
+                self.assertTrue(any("monitor sem margem" in s for s in allowance.snapshot()))
+                self.assertEqual(report.recheck_once(self.args),75)
+                build.assert_not_called()
+                tomorrow=common.now_local()+timedelta(days=1)
+                with patch.object(allowance,"now_local",return_value=tomorrow):
+                    self.assertFalse(allowance.preflight())
+                    self.assertEqual(report.recheck_once(self.args),0)
+                    output.touch()
+                    self.assertEqual(report.recheck_once(self.args),0)
+                    build.assert_called_once_with("daily",self.args)
+
+    def test_audit_competes_with_itself_and_stays_inside_total(self):
+        import allowance
+        model="gpt-6-luna"
+        # Frozen test limit 1M each. The audit may use up to 100k from it.
+        with allowance.reserve(model,95000,1000,audit=True):
+            with self.assertRaises(allowance.Limit):
+                with allowance.reserve(model,*allowance.GATE,audit=True):
+                    self.fail()
+            with allowance.reserve(model,*allowance.GATE):
+                pass
+        common.record_ai_usage(stage="daily_recheck",model=model,service_tier=None,input_tokens=95000)
+        with self.assertRaises(allowance.Limit):
+            with allowance.reserve(model,*allowance.GATE,audit=True):
+                self.fail()
+        with allowance.reserve(model,*allowance.GATE):
+            pass
+        common.record_ai_usage(stage="triage",model=model,service_tier=None,input_tokens=904999)
+        with self.assertRaises(allowance.Limit):
+            with allowance.reserve(model,2,1,audit=True):
+                self.fail()
+
+    def test_no_fallback_spending_for_audit(self):
+        client=Mock()
+        client.responses.parse.return_value.output_parsed=None
+        client.responses.parse.return_value.service_tier=None
+        with patch.object(sequence,"OpenAI",return_value=client):
+            with self.assertRaises(sequence.AnalysisError):
+                sequence.classify(self.cam,fixture("",1,self.start,self.start+timedelta(seconds=4),
+                    self.root,0),audit=True)
+        self.assertEqual(client.responses.parse.call_count,1)
+
+    def test_no_gate_alarm_from_unrelated_room_view(self):
+        ans=answer(category="garage_gate_open",status="critical",frame_ids=[0,15])
+        result,_=sequence.check(ans,{0:None,15:None},self.gate,16)
+        self.assertEqual(result.status,"uncertain")
+        self.assertNotEqual(result.category,"garage_gate_open")
+
+    def test_review_rank_prefers_crossing_over_vehicle_or_routine_side(self):
+        import crossings
+        def rank(text):
+            return crossings.priority(dict(description=text,category=crossings.PED,dvr="100",channel=3))
+        self.assertGreater(rank("Uma pessoa atravessa a abertura do portão entre os quadros."),
+                           rank("Uma pessoa caminha e sai do campo de visão."))
+        self.assertGreater(rank("Pessoa sai pelo portão de veículos para a rua."),
+                           rank("Uma pessoa atravessa a abertura do portão entre os quadros."))
+        self.assertLess(rank("Uma pessoa atravessa a passagem estreita. O portão está fechado."),
+                        rank("Pessoa em pé junto à abertura do portão."))
+        self.assertEqual(rank("Portão de veículos sem pessoas ou veículos visíveis."),0)
+        self.assertEqual(crossings.priority(dict(description="Um veículo sai do enquadramento.",
+                         dvr="100",channel=4,category="normal_activity")),0)
+        frames=fixture("",1,self.start,self.start+timedelta(seconds=4),self.root,0)
+        out=crossings.check(self.crossing(opening="side",category="background_motion"),frames)
+        self.assertEqual((out.category,out.status),("normal_activity","normal"))
+
+    def test_gate_media_preserved_when_budget_blocks_call(self):
+        import crossings, allowance
+        rows=[dict(event_key="gate",dvr="100",channel=3,started_at=self.start.isoformat(),
+                   ended_at=None,description="Pessoa sai pelo portão.",category="normal_activity",
+                   evidence_path=None,error=None)]
+        evidence=[]
+        with patch.object(sequence,"capture",fixture),patch.object(crossings,"classify",
+             side_effect=allowance.Limit("Limite preventivo de tokens")),patch.object(crossings,"enqueue") as push:
+            reviews=crossings.recheck(rows,monitor.CAMERAS,self.root,evidence)
+        self.assertIn("sem avaliação",reviews["gate"])
+        self.assertEqual(len(evidence),1)
+        self.assertTrue(evidence[0][2].is_file())
+        self.assertFalse(isinstance(evidence[0][1],crossings.Crossing))
+        push.assert_not_called()

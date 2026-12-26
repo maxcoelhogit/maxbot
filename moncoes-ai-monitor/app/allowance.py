@@ -17,6 +17,14 @@ class Limit(RuntimeError):
     pass
 
 
+# These are estimated requests, always inside the existing per-model envelope.
+# Audit usage is a subset of the total and can never extend it.
+ROOM = (9100, 1800)
+GATE = (6500, 950)
+AUDIT_DIVISOR = 10
+NAMES = ("entrada", "entrada sem cache", "saída")
+
+
 def _setup(con):
     con.execute("""CREATE TABLE IF NOT EXISTS vision_limits(
         model TEXT PRIMARY KEY, allowance_in INTEGER, allowance_full INTEGER,
@@ -56,21 +64,63 @@ def _state(con, model, today):
     return limits, tuple(used), (held[0],held[0],held[1])
 
 
-@contextmanager
-def reserve(model, incoming, outgoing):
-    """Reserve before the request. The caller records actual usage before release."""
-    key = uuid.uuid4().hex
+def _remaining(con, model, today, audit):
+    limits, used, held = _state(con, model, today)
+    room = tuple(c-u-h for c,u,h in zip(limits[:3], used, held))
+    if audit:
+        spent = con.execute("""SELECT COALESCE(SUM(input_tokens),0),
+            COALESCE(SUM(MAX(0,input_tokens-cached_input_tokens)),0),
+            COALESCE(SUM(output_tokens),0) FROM ai_usage WHERE model=?
+            AND substr(created_at,1,10)=? AND stage LIKE '%recheck%'""",
+            (model,today.isoformat())).fetchone()
+        r = con.execute("""SELECT COALESCE(SUM(incoming),0), COALESCE(SUM(outgoing),0)
+            FROM vision_reservations WHERE model=? AND key LIKE 'audit:%'""",(model,)).fetchone()
+        room = tuple(min(a,c//AUDIT_DIVISOR-u-h) for a,c,u,h in
+                     zip(room,limits[:3],spent,(r[0],r[0],r[1])))
+    return room,limits
+
+
+def _blocked(room, incoming, outgoing):
+    return [k for k,n,left in zip(NAMES,(incoming,incoming,outgoing),room) if n>left]
+
+
+def preflight(segments=6,gates=6):
+    """Plan a batch without reserving funds overnight. Re-check on every call."""
+    needs = {}
+    for role, count, (a,b) in (("REVIEW",segments,ROOM),("TRIAGE",gates,GATE)):
+        if count:
+            model = os.getenv(f"MONCOES_AI_{role}_MODEL","gpt-6-luna")
+            i,o = needs.get(model,(0,0))
+            needs[model] = (i+a*count,o+b*count)
+    today = now_local().date()
+    reasons = []
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         _setup(con)
-        limits, used, held = _state(con, model, now_local().date())
-        allowed = all(u+h+n <= cap for u,h,n,cap in
-                      zip(used,held,(incoming,incoming,outgoing),limits))
-        if allowed:
+        for model, (i,o) in needs.items():
+            room, _ = _remaining(con,model,today,True)
+            short = _blocked(room,i,o)
+            if short:
+                reasons.append(f"{model} | margem de reanálise insuficiente em " + ", ".join(short))
+    return reasons
+
+
+@contextmanager
+def reserve(model, incoming, outgoing, *, audit=False):
+    """Reserve before the request. The caller records actual usage before release."""
+    key = ("audit:" if audit else "live:") + uuid.uuid4().hex
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        _setup(con)
+        room, limits = _remaining(con, model, now_local().date(), audit)
+        blocked = _blocked(room,incoming,outgoing)
+        if not blocked:
             con.execute("INSERT INTO vision_reservations VALUES(?,?,?,?,?)",
                         (key,model,time.time()+240,incoming,outgoing))
-    if not allowed:
-        raise Limit("Limite preventivo de tokens" if limits[0] else "Sem base diária de tokens")
+    if blocked:
+        if not limits[0]:
+            raise Limit("Sem base diária de tokens")
+        raise Limit("Limite preventivo de tokens (" + ", ".join(blocked) + ")")
     try:
         yield
     finally:
@@ -104,6 +154,14 @@ def snapshot():
             caps, used, _ = _state(con, model, today)
             lines.append(f"{model} | entrada {used[0]}/{caps[0]} | sem cache {used[1]}/{caps[1]} "
                          f"| saída {used[2]}/{caps[2]} | {caps[3]}")
+            for audit,role in [(False,"monitor"),(True,"reanálise")]:
+                left,_ = _remaining(con,model,today,audit)
+                paths = [name for key, name, size in (("TRIAGE","portão",GATE),("REVIEW","sala",ROOM))
+                         if os.getenv(f"MONCOES_AI_{key}_MODEL","gpt-6-luna") == model
+                         and _blocked(left,*size)]
+                if paths:
+                    lines.append(f"{model} | {role} sem margem para " + " e ".join(paths)
+                                 + " | conferir imagens localmente")
         for row in con.execute("""SELECT model, CASE WHEN stage LIKE '%recheck%' THEN 'Reanálise'
             ELSE 'Operação' END AS kind, COUNT(*), SUM(input_tokens),
             SUM(cached_input_tokens), SUM(output_tokens)

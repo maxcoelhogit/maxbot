@@ -150,3 +150,34 @@ A entrada é estimada antes de cada chamada e a saída tem limite explícito.
 É um controle em tokens, não um teto financeiro do provedor. Tarifas, cache,
 tráfego de outras câmeras e custos de processamento local podem variar.
 Confira a seção de consumo no PDF e `sudo moncoesctl ai-usage`.
+
+### Reanálise com verificação prévia e uma tentativa programada
+
+```bash
+sudo moncoesctl recheck-once DVR/CANAL AAAA-MM-DD HH:MM HH:MM
+```
+
+O comando confere a margem para uma amostra de até seis leituras da sala e
+seis do portão antes de acessar o DVR. Se houver margem, roda imediatamente.
+Se faltar, o controlador cria um timer temporário do systemd para uma única
+tentativa às 00h05 do dia seguinte, na hora da VM. O segundo teste de margem
+pode impedir o relatório. O timer não sobrevive a uma reinicialização da VM.
+A saída mostra o comando para consultar o log. A trava evita execuções
+simultâneas desse comando. Enquanto o PDF da janela estiver salvo, repetir
+`recheck-once` informa o caminho e não consulta o DVR nem publica de novo.
+`report-daily --recheck` continua disponível para nova captura manual, inclusive
+quando só há margem para inspeção local.
+
+A reserva de cada chamada de reanálise considera também um sublimite diário de
+10% por modelo e categoria de tokens, incluído na referência existente.
+Chamadas anteriores de reanálise no mesmo dia contam. O saldo ainda pode variar
+durante o teste. O monitor pode usar a margem remanescente acima do sublimite,
+até a referência geral. Se o total se esgotar, a análise de sala e portão fica
+restrita à inspeção local até o próximo dia. Não há troca para outro modelo
+durante a reanálise. Confira os avisos em `sudo moncoesctl ai-usage`.
+
+O relatório separa segundos recuperados de segundos avaliados. A lista de
+candidatos usa descrições e categorias, sem contar infrações. A seleção prioriza
+possíveis saídas, a passagem pelo vão e a câmera frontal. Anexa os mosaicos
+disponíveis inclusive quando a chamada é bloqueada. Uma vista da sala de
+energia, isoladamente, não gera alarme crítico por duração de abertura do portão.
