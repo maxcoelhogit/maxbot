@@ -475,7 +475,8 @@ def add_gate_index(story, styles, rows, cameras, reviews, metrics, evidence=()):
                               ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,PALE_BLUE])])))
     story.extend([Spacer(1,10),Paragraph("Consumo de IA no dia da emissão",styles["Section"]),
             Paragraph("Tokens por modelo. A reserva é preventiva. Entrada sem cache já faz parte "
-                      "da entrada total. As reanálises podem usar até 10% da referência diária por modelo, "
+                      "da entrada total. A referência diária não bloqueia o monitoramento. "
+                      "As reanálises podem usar até 10% da referência diária por modelo, "
                       "dentro dos limites de entrada, entrada sem cache e saída.",
                       styles["BodyReport"])])
     for msg in metrics:

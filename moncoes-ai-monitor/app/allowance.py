@@ -1,8 +1,8 @@
-"""Admission control for revised camera paths, shared across monitor and reports.
+"""Admission control for optional door searches and historical replays.
 
 No price conversion. Use separate input, uncached input and output counters by
-requested model. Never count cached/reasoning tokens twice. Other cameras keep
-their existing path, but their recorded usage reduces remaining headroom.
+requested model. Live requests are accounted for after the call. They never
+wait for a reservation or depend on optional work's remaining balance.
 """
 from __future__ import annotations
 import os
@@ -17,8 +17,7 @@ class Limit(RuntimeError):
     pass
 
 
-# These are estimated requests, always inside the existing per-model envelope.
-# Audit usage is a subset of the total and can never extend it.
+# Estimates for optional admission. All requests keep per-response ceilings.
 ROOM = (9100, 1800)
 GATE = (6500, 950)
 AUDIT_DIVISOR = 10
@@ -106,9 +105,12 @@ def preflight(segments=6,gates=6):
 
 
 @contextmanager
-def reserve(model, incoming, outgoing, *, audit=False):
-    """Reserve before the request. The caller records actual usage before release."""
-    key = ("audit:" if audit else "live:") + uuid.uuid4().hex
+def reserve(model, incoming, outgoing, *, audit=False, supplemental=False):
+    """Never put a budget query on the live path, even if history is missing."""
+    if not audit and not supplemental:
+        yield
+        return
+    key = ("audit:" if audit else "extra:") + uuid.uuid4().hex
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         _setup(con)
@@ -146,23 +148,27 @@ def snapshot():
     today = now_local().date()
     models = sorted(set(os.getenv(f"MONCOES_AI_{s}_MODEL","gpt-6-luna")
                         for s in ("REVIEW","TRIAGE")))
-    lines = []
+    lines = ["Monitor | portão e sala sem bloqueio pelo limite diário local. Uso contabilizado."]
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         _setup(con)
         for model in models:
             caps, used, _ = _state(con, model, today)
-            lines.append(f"{model} | entrada {used[0]}/{caps[0]} | sem cache {used[1]}/{caps[1]} "
+            lines.append(f"{model} | uso/referência | entrada {used[0]}/{caps[0]} | sem cache {used[1]}/{caps[1]} "
                          f"| saída {used[2]}/{caps[2]} | {caps[3]}")
-            for audit,role in [(False,"monitor"),(True,"reanálise")]:
+            for audit,role in [(False,"busca complementar"),(True,"reanálise")]:
                 left,_ = _remaining(con,model,today,audit)
                 paths = [name for key, name, size in (("TRIAGE","portão",GATE),("REVIEW","sala",ROOM))
+                         if (audit or key=="REVIEW")
                          if os.getenv(f"MONCOES_AI_{key}_MODEL","gpt-6-luna") == model
                          and _blocked(left,*size)]
                 if paths:
                     lines.append(f"{model} | {role} sem margem para " + " e ".join(paths)
                                  + " | conferir imagens localmente")
         for row in con.execute("""SELECT model, CASE WHEN stage LIKE '%recheck%' THEN 'Reanálise'
+            WHEN stage = 'door_extra' THEN 'Busca complementar'
+            WHEN stage = 'gate' THEN 'Monitor do portão'
+            WHEN stage = 'sequence' THEN 'Monitor da sala'
             ELSE 'Operação' END AS kind, COUNT(*), SUM(input_tokens),
             SUM(cached_input_tokens), SUM(output_tokens)
             FROM ai_usage WHERE substr(created_at,1,10)=? GROUP BY 1,2 ORDER BY 1,2""",

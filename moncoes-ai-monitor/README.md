@@ -140,16 +140,25 @@ sem inscrições ativas gera aviso no log, sem reenviar o evento.
 
 ### Controle de consumo
 
-Na primeira utilização com histórico, a VM fixa por modelo a média dos dias com
-uso operacional nos sete dias anteriores, sem reanálises. Para os novos fluxos
-de porta e portão, a reserva preventiva verifica entrada, entrada sem cache e
-saída contra o uso total do dia, incluindo chamadas simultâneas e reanálises.
-As demais câmeras mantêm o fluxo original. Sem histórico anterior ou sem margem
-os quadros ficam para revisão local e a IA não é acionada por estes fluxos.
-A entrada é estimada antes de cada chamada e a saída tem limite explícito.
-É um controle em tokens, não um teto financeiro do provedor. Tarifas, cache,
-tráfego de outras câmeras e custos de processamento local podem variar.
-Confira a seção de consumo no PDF e `sudo moncoesctl ai-usage`.
+O monitor processa eventos do DVR liberados pelo pré-filtro mesmo quando o
+consumo supera a referência diária ou ainda não há histórico. Portão e sala
+mantêm os limites por resposta e o registro de tokens. A política local não
+elimina eventuais falhas de gravação, conexão, autenticação ou cota do provedor.
+
+Na primeira utilização com histórico, a VM fixa por modelo a média dos dias
+com uso operacional nos sete dias anteriores, excluindo reanálises. A reserva
+de tokens restringe somente a revisão histórica e a busca adicional em lacunas
+após a abertura da porta quando o único sinal é uma variação de imagem.
+Detecções do pré-filtro e falhas do detector nessa janela mantêm a prioridade
+operacional. Um trecho extra salvo apenas para inspeção local não impede o
+processamento posterior de um evento do DVR no mesmo horário.
+
+O PDF e `sudo moncoesctl ai-usage` separam o uso do portão, sala, consultas
+adicionais, reanálises e demais operações. A referência considera a entrada,
+a parte sem cache e a saída. O custo pode variar com o tráfego, cache e tarifas.
+O comando `sudo bash update.sh --code-only` reinicia apenas o monitor.
+Consulte `sudo systemctl list-timers --all 'moncoes-recheck-*'` para verificar
+as reanálises já agendadas.
 
 ### Reanálise com verificação prévia e uma tentativa programada
 
@@ -171,10 +180,9 @@ quando só há margem para inspeção local.
 A reserva de cada chamada de reanálise considera também um sublimite diário de
 10% por modelo e categoria de tokens, incluído na referência existente.
 Chamadas anteriores de reanálise no mesmo dia contam. O saldo ainda pode variar
-durante o teste. O monitor pode usar a margem remanescente acima do sublimite,
-até a referência geral. Se o total se esgotar, a análise de sala e portão fica
-restrita à inspeção local até o próximo dia. Não há troca para outro modelo
-durante a reanálise. Confira os avisos em `sudo moncoesctl ai-usage`.
+durante o teste. O consumo real do monitor reduz a margem das tarefas
+opcionais. Se a margem acabar, essas tarefas preservam as imagens disponíveis
+para inspeção local. A reanálise não troca de modelo para contornar limites.
 
 O relatório separa segundos recuperados de segundos avaliados. A lista de
 candidatos usa descrições e categorias, sem contar infrações. A seleção prioriza

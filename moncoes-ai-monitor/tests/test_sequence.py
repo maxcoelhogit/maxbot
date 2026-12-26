@@ -352,7 +352,7 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(send.call_count,2)
         self.assertEqual(send.call_args.args[0],payload)
 
-    def test_cost_admission_is_atomic_and_model_specific(self):
+    def test_supplemental_cost_admission_is_atomic_and_model_specific(self):
         import allowance
         model="test-budget"
         with common.db() as con:
@@ -360,19 +360,19 @@ class ReplayTest(unittest.TestCase):
                         "VALUES(?,?,?,?,?,?)",(self.start.isoformat(),model,"triage",25000,5000,4000))
             con.execute("INSERT INTO ai_usage(created_at,model,stage,input_tokens,output_tokens) "
                         "VALUES(?,?,?,?,?)",(self.start.isoformat(),model,"daily_recheck",1000000,60000))
-        with allowance.reserve(model,15000,1800):
+        with allowance.reserve(model,15000,1800,supplemental=True):
             with self.assertRaises(allowance.Limit):
-                with allowance.reserve(model,6000,600):
+                with allowance.reserve(model,6000,600,supplemental=True):
                     self.fail()
-        with allowance.reserve(model,18000,3000):
+        with allowance.reserve(model,18000,3000,supplemental=True):
             pass
         with self.assertRaises(allowance.Limit):
-            with allowance.reserve("absent",500,100):
+            with allowance.reserve("absent",500,100,supplemental=True):
                 self.fail()
         common.record_ai_usage(stage="gate_recheck",model=model,service_tier=None,input_tokens=19500,
                                cached_input_tokens=500,output_tokens=3000)
         with self.assertRaises(allowance.Limit):
-            with allowance.reserve(model,1500,100):
+            with allowance.reserve(model,1500,100,supplemental=True):
                 self.fail()
 
     def test_replay_limits_preserve_evidence_without_claiming_analysis(self):
@@ -501,7 +501,8 @@ class ReplayTest(unittest.TestCase):
             output=self.root/"report.pdf"
             with patch.object(report,"build",return_value=output) as build:
                 self.assertIn("entrada sem cache",allowance.preflight()[0])
-                self.assertTrue(any("monitor sem margem" in s for s in allowance.snapshot()))
+                self.assertTrue(any("sem bloqueio pelo limite diário" in s for s in allowance.snapshot()))
+                self.assertTrue(any("reanálise sem margem" in s for s in allowance.snapshot()))
                 self.assertEqual(report.recheck_once(self.args),75)
                 build.assert_not_called()
                 tomorrow=common.now_local()+timedelta(days=1)
@@ -580,3 +581,103 @@ class ReplayTest(unittest.TestCase):
         self.assertTrue(evidence[0][2].is_file())
         self.assertFalse(isinstance(evidence[0][1],crossings.Crossing))
         push.assert_not_called()
+
+    def _exhaust_reference(self):
+        import allowance
+        model="gpt-6-luna"
+        env=patch.dict(os.environ,MONCOES_AI_TRIAGE_MODEL=model,MONCOES_AI_REVIEW_MODEL=model)
+        env.start()
+        self.addCleanup(env.stop)
+        with common.db() as con:
+            con.execute("""UPDATE vision_limits SET allowance_in=2405465,
+                allowance_full=1129842,allowance_out=300526 WHERE model=?""",(model,))
+        for stage, incoming, cached, outgoing in [
+                ("triage",4556628,999954,254937), ("daily_recheck",142663,7306,7920)]:
+            common.record_ai_usage(stage=stage,model=model,service_tier=None,
+                input_tokens=incoming,cached_input_tokens=cached,output_tokens=outgoing)
+        self.assertTrue(allowance.preflight())
+
+    def _client(self,result):
+        client=Mock()
+        response=client.responses.parse.return_value
+        response.service_tier="default"
+        response.model="gpt-6-luna"
+        response.usage=Mock(input_tokens=2100,output_tokens=200,input_tokens_details=None,output_tokens_details=None)
+        response.output_parsed=result
+        return client
+
+    def test_live_gate_push_and_usage_despite_history_overrun(self):
+        import crossings, allowance
+        self._exhaust_reference()
+        when=common.now_local().replace(microsecond=0)
+        common.set_state("gate_admin_from",str(when.timestamp()-10))
+        self.addCleanup(common.set_state,"gate_admin_from","off")
+        frames=fixture("",3,self.start,self.start+timedelta(seconds=12),self.root,0)
+        with common.db() as con:
+            crossings.queue(con)
+            con.execute("DELETE FROM gate_queue")
+            con.execute("DROP TABLE IF EXISTS gate_notices")
+        client=self._client(self.crossing(after=11))
+        with patch.object(monitor,"MODE","observe"),patch.object(monitor,"capture_live_frames",
+                return_value=list(frames.values())),patch.object(monitor,"inspect_frames",return_value=self.gate),\
+                patch.object(crossings,"OpenAI",return_value=client),patch.object(monitor,
+                "publish_portal_event",return_value=True) as post:
+            self.assertTrue(monitor.process_event("100",3,when))
+            self.assertTrue(post.call_args.args[0]["notify_external"])
+            self.assertEqual(post.call_args.args[0]["category"],crossings.PED)
+            post.assert_called_once()
+            replay=crossings.inspect(monitor.CAMERAS["100"]["channels"]["3"],
+                     list(frames.values()),self.root/"review.jpg",audit=True)
+            self.assertIn("Limite preventivo",replay.description)
+            client.responses.parse.assert_called_once()
+        with common.db() as con:
+            row=con.execute("SELECT input_tokens,output_tokens FROM ai_usage WHERE stage='gate'").fetchone()
+            self.assertEqual(tuple(row),(2100,200))
+        self.assertTrue(any("Monitor do portão" in s for s in allowance.snapshot()))
+
+    def test_room_poll_and_person_in_gap_continue_but_replay_stays_limited(self):
+        self._exhaust_reference()
+        client=self._client(positive())
+        end=self.start+timedelta(seconds=12)
+        with patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",
+                return_value=self.gate),patch.object(sequence,"OpenAI",return_value=client),\
+                patch.object(monitor,"publish_portal_event"),patch.object(monitor,"notify_if_critical") as alert:
+            self.assertTrue(monitor.process_event("101",1,self.start,end,"poll"))
+            alert.assert_called_once()
+            gap=sequence.review(self.cam,"test","101",1,self.start,end,self.root,watch=True,gap=True)
+            self.assertTrue(gap.evaluated)
+            replay=sequence.review(self.cam,"test","101",1,self.start,end,self.root,audit=True)
+            self.assertFalse(replay.evaluated)
+            self.assertEqual(client.responses.parse.call_count,2)
+        with common.db() as con:
+            self.assertEqual(con.execute("SELECT SUM(input_tokens) FROM ai_usage WHERE stage='sequence'").fetchone()[0],4200)
+
+    def test_optional_gap_does_not_hide_later_dvr_event(self):
+        import door_watch
+        self._exhaust_reference()
+        end=self.start+timedelta(seconds=8)
+        client=self._client(positive())
+        with patch.object(sequence,"capture",fixture),patch.object(sequence.vision,"changes",return_value=True),\
+                patch.object(sequence,"inspect_frames",return_value=sequence.PrefilterDecision(False)),\
+                patch.object(door_watch,"recent",return_value=self.start),patch.object(monitor,"publish_portal_event"):
+            self.assertTrue(monitor.process_event("101",1,self.start,end,"door_watch"))
+            with common.db() as con:
+                row=con.execute("SELECT * FROM events").fetchone()
+                self.assertEqual(row["ai_model"],"local_only")
+                self.assertTrue(Path(row["evidence_path"]).is_file())
+        with patch.object(sequence,"capture",fixture),patch.object(sequence,"inspect_frames",
+                return_value=self.gate),patch.object(sequence,"OpenAI",return_value=client),\
+                patch.object(monitor,"publish_portal_event"),patch.object(monitor,"notify_if_critical") as alert:
+            self.assertTrue(monitor.process_event("101",1,self.start,end,"poll"))
+            alert.assert_called_once()
+            client.responses.parse.assert_called_once()
+
+    def test_live_no_budget_dependency_and_no_extra_replay_when_history_missing(self):
+        import allowance
+        with patch.object(allowance,"db",side_effect=AssertionError("budget lookup on live path")):
+            with allowance.reserve("new",*allowance.ROOM):
+                pass
+        for kwargs in [dict(audit=True),dict(supplemental=True)]:
+            with self.assertRaises(allowance.Limit):
+                with allowance.reserve("new",*allowance.ROOM,**kwargs):
+                    self.fail()

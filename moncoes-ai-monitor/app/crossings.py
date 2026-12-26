@@ -20,8 +20,7 @@ from sequence import uncertain, SYSTEM_SEQUENCE
 log = logging.getLogger("moncoes-monitor")
 PED = "pedestrian_garage_access"
 DIRECTION = {"out":"Saída a pé", "in":"Entrada a pé", "unknown":"Sentido incerto"}
-PROMPT = """Veja a sequência rotulada por IDs crescentes em ordem de leitura.
-Avalie todos os riscos da câmera. Para pedestres determine o vão realmente
+PROMPT = """Para pedestres determine o vão realmente
 atravessado, o lado de origem e de destino. vehicle = vão largo de automóveis.
 side = passagem estreita lateral AUTORIZADA, mesmo junto das grades. Na vista
 frontal essa passagem fica à esquerda do portão grande. Exija a abertura
@@ -35,7 +34,7 @@ basta. Atravessar exige pedestre a pé em lados opostos do mesmo vão em IDs
 distintos. Cite before e after ou -1 se ausentes. Não ligue pessoas diferentes.
 Para passagem a pé use pedestrian_garage_access, sem concluir infração ou
 identidade. Preserve riscos independentes mais graves. Não calcule tempo de
-portão aberto sem medidas confiáveis. Descrição objetiva em até 200 caracteres."""
+portão aberto sem medidas confiáveis."""
 
 
 class Crossing(Analysis):

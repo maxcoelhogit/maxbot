@@ -81,6 +81,7 @@ def event_exists_nearby(
         row = con.execute(
             """SELECT 1 FROM events
                WHERE dvr=? AND channel=? AND error IS NULL
+                 AND NOT (source='door_watch' AND COALESCE(ai_model,'')='local_only')
                  AND started_at>=? AND started_at<=?
                LIMIT 1""",
             (dvr, channel, lower, upper),
@@ -218,7 +219,7 @@ def process_event(
         if chronological:
             previous = door_watch.recent(dvr,channel,start)
             reading = sequence.review(cam, host, dvr, channel, start, end, work,
-                                      watch=previous is not None)
+                                      watch=previous is not None, gap=source=="door_watch")
             decision = reading.decision
             if reading.final:
                 door_watch.correlate(reading,previous,start)
